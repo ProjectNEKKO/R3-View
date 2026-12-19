@@ -44,16 +44,9 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 
-# local agent skills & docs
-.agents/
-docs/
-
 # vercel
 .vercel
 
 # typescript
 *.tsbuildinfo
 next-env.d.ts
-GEMINI.md
-AGENTS.md
-SKILLS.md
