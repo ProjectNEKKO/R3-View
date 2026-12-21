@@ -1,11 +1,52 @@
-// Prisma schema placeholder for Cert Command Center (PostgreSQL)
+// Prisma schema for Cert Command Center (PostgreSQL)
 // Define models incrementally as each module is built.
 
 generator client {
-  provider = "prisma-client-js"
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
 }
 
 datasource db {
   provider = "postgresql"
-  url      = env("DATABASE_URL")
+}
+
+enum CertTrack {
+  CCNA
+  AWS
+}
+
+enum CardType {
+  standard
+  match
+}
+
+model Flashcard {
+  id           String      @id @default(cuid())
+  track        CertTrack
+  domain       String
+  type         CardType    @default(standard)
+  prompt       String
+  answer       String
+  note         String?
+  intervalDays Int         @default(0)
+  easeFactor   Float       @default(2.5)
+  repetitions  Int         @default(0)
+  nextReviewAt DateTime    @default(now())
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  reviews      ReviewLog[]
+
+  @@index([track, domain])
+  @@index([nextReviewAt])
+}
+
+model ReviewLog {
+  id         String    @id @default(cuid())
+  cardId     String
+  card       Flashcard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  rating     Int
+  reviewedAt DateTime  @default(now())
+
+  @@index([reviewedAt])
+  @@index([cardId])
 }

@@ -6,6 +6,7 @@ out
 .agents
 docs
 .env*
+src/generated/prisma
 *.log
 npm-debug.log*
 Dockerfile

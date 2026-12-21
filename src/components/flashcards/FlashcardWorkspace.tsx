@@ -2,15 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { isCardDue, scheduleNextReview, type RecallRating } from "@/lib/sm2";
+import { isCardDue, type RecallRating } from "@/lib/sm2";
 import {
-  createFlashcard,
-  getTodayKey,
-  loadCards,
-  loadTodayStats,
-  resetStarterDeck,
-  saveCards,
-  saveTodayStats,
+  createFlashcardRequest,
+  deleteFlashcardRequest,
+  fetchFlashcardsData,
+  resetFlashcardsRequest,
+  reviewFlashcardRequest,
+  updateFlashcardRequest,
   type CertTrack,
   type DailyReviewStats,
   type Flashcard,
@@ -63,7 +62,11 @@ export function FlashcardWorkspace() {
   const prefersReduced = useReducedMotion();
 
   const [mounted, setMounted] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [nowMs, setNowMs] = useState(0);
+
   const [cards, setCards] = useState<Flashcard[]>([]);
   const [todayStats, setTodayStats] = useState<DailyReviewStats>({
     dateKey: "",
@@ -85,27 +88,16 @@ export function FlashcardWorkspace() {
   const [revealed, setRevealed] = useState(false);
   const [matchInput, setMatchInput] = useState("");
 
-  useEffect(() => {
-    const now = new Date();
-    const initialCards = loadCards();
-    const initialStats = loadTodayStats(now);
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setNowMs(now.getTime());
-    setCards(initialCards);
-    setTodayStats(initialStats);
-    setSessionQueue(buildQueueIds(initialCards, "ALL", "ALL", false, now));
-    setMounted(true);
-  }, []);
-
   const resetQueueState = useCallback(
     (
       nextCards: Flashcard[],
       nextTrack: TrackFilter,
       nextDomain: string,
-      nextReviewAhead: boolean
+      nextReviewAhead: boolean,
+      now = new Date()
     ) => {
       setSessionQueue(
-        buildQueueIds(nextCards, nextTrack, nextDomain, nextReviewAhead)
+        buildQueueIds(nextCards, nextTrack, nextDomain, nextReviewAhead, now)
       );
       setRelearningIds(new Set());
       setQueueIndex(0);
@@ -114,6 +106,37 @@ export function FlashcardWorkspace() {
     },
     []
   );
+
+  const loadFromServer = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await fetchFlashcardsData();
+      const now = new Date();
+      setNowMs(now.getTime());
+      setCards(data.cards);
+      setTodayStats(data.todayStats);
+      setSessionQueue(buildQueueIds(data.cards, "ALL", "ALL", false, now));
+      setRelearningIds(new Set());
+      setQueueIndex(0);
+      setRevealed(false);
+      setMatchInput("");
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load flashcards from database."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setMounted(true);
+    void loadFromServer();
+  }, [loadFromServer]);
 
   const availableDomains = useMemo(() => {
     const set = new Set<string>();
@@ -134,7 +157,7 @@ export function FlashcardWorkspace() {
   }, [cards, trackFilter, domainFilter]);
 
   const telemetry = useMemo(() => {
-    if (!mounted) return { dueCount: 0, newCount: 0 };
+    if (!mounted || nowMs === 0) return { dueCount: 0, newCount: 0 };
     const now = new Date(nowMs);
     let dueCount = 0;
     let newCount = 0;
@@ -202,73 +225,54 @@ export function FlashcardWorkspace() {
   );
 
   const handleRate = useCallback(
-    (rating: RecallRating) => {
-      if (!activeCard) return;
+    async (rating: RecallRating) => {
+      if (!activeCard || isSubmitting) return;
 
-      const now = new Date();
-      setNowMs(now.getTime());
-      const result = scheduleNextReview(
-        {
-          intervalDays: activeCard.intervalDays,
-          easeFactor: activeCard.easeFactor,
-          repetitions: activeCard.repetitions,
-          nextReviewAt: new Date(activeCard.nextReviewAt),
-        },
-        rating,
-        now
-      );
+      setIsSubmitting(true);
+      setError(null);
+      try {
+        const { card: updatedCard, result, todayStats: nextStats } =
+          await reviewFlashcardRequest(activeCard.id, rating);
 
-      const updatedCards = cards.map((card) =>
-        card.id === activeCard.id
-          ? {
-              ...card,
-              intervalDays: result.intervalDays,
-              easeFactor: result.easeFactor,
-              repetitions: result.repetitions,
-              nextReviewAt: result.nextReviewAt.toISOString(),
-            }
-          : card
-      );
-      setCards(updatedCards);
-      saveCards(updatedCards);
+        const now = new Date();
+        setNowMs(now.getTime());
+        setCards((prev) =>
+          prev.map((card) => (card.id === updatedCard.id ? updatedCard : card))
+        );
+        setTodayStats(nextStats);
 
-      const todayKey = getTodayKey(now);
-      const nextStats: DailyReviewStats = {
-        dateKey: todayKey,
-        reviewedCount:
-          (todayStats.dateKey === todayKey ? todayStats.reviewedCount : 0) + 1,
-        againCount:
-          (todayStats.dateKey === todayKey ? todayStats.againCount : 0) +
-          (rating === 1 ? 1 : 0),
-      };
-      setTodayStats(nextStats);
-      saveTodayStats(nextStats);
+        // Update active session queue (Anki-style intra-session re-queue on Again)
+        const nextQueue = validQueue.filter((_, idx) => idx !== safeIndex);
+        const nextRelearning = new Set(relearningIds);
+        if (result.relearnInSession) {
+          nextRelearning.add(activeCard.id);
+          const insertAt = Math.min(nextQueue.length, safeIndex + 2);
+          nextQueue.splice(insertAt, 0, activeCard.id);
+        } else {
+          nextRelearning.delete(activeCard.id);
+        }
 
-      // Update active session queue (Anki-style intra-session re-queue on Again)
-      const nextQueue = validQueue.filter((_, idx) => idx !== safeIndex);
-      const nextRelearning = new Set(relearningIds);
-      if (result.relearnInSession) {
-        nextRelearning.add(activeCard.id);
-        const insertAt = Math.min(nextQueue.length, safeIndex + 2);
-        nextQueue.splice(insertAt, 0, activeCard.id);
-      } else {
-        nextRelearning.delete(activeCard.id);
+        setSessionQueue(nextQueue);
+        setRelearningIds(nextRelearning);
+        setQueueIndex(
+          nextQueue.length === 0 ? 0 : Math.min(safeIndex, nextQueue.length - 1)
+        );
+        setRevealed(false);
+        setMatchInput("");
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to save review."
+        );
+      } finally {
+        setIsSubmitting(false);
       }
-
-      setSessionQueue(nextQueue);
-      setRelearningIds(nextRelearning);
-      setQueueIndex(
-        nextQueue.length === 0 ? 0 : Math.min(safeIndex, nextQueue.length - 1)
-      );
-      setRevealed(false);
-      setMatchInput("");
     },
-    [activeCard, cards, relearningIds, safeIndex, todayStats, validQueue]
+    [activeCard, isSubmitting, relearningIds, safeIndex, validQueue]
   );
 
   // Keyboard-first study shortcuts: Space to reveal, 1-4 to rate, Left/Right to browse
   useEffect(() => {
-    if (!mounted || viewMode !== "review" || !activeCard) return;
+    if (!mounted || loading || viewMode !== "review" || !activeCard) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -294,13 +298,14 @@ export function FlashcardWorkspace() {
 
       if (
         revealed &&
+        !isSubmitting &&
         (event.key === "1" ||
           event.key === "2" ||
           event.key === "3" ||
           event.key === "4")
       ) {
         event.preventDefault();
-        handleRate(Number(event.key) as RecallRating);
+        void handleRate(Number(event.key) as RecallRating);
         return;
       }
 
@@ -315,52 +320,92 @@ export function FlashcardWorkspace() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mounted, viewMode, activeCard, revealed, handleRate, handleNavigate]);
+  }, [
+    mounted,
+    loading,
+    viewMode,
+    activeCard,
+    revealed,
+    isSubmitting,
+    handleRate,
+    handleNavigate,
+  ]);
 
-  const handleCreateCard = (input: FlashcardInput) => {
-    const newCard = createFlashcard(input);
-    const updated = [newCard, ...cards];
-    setCards(updated);
-    saveCards(updated);
-    resetQueueState(updated, trackFilter, domainFilter, reviewAhead);
+  const handleCreateCard = async (input: FlashcardInput) => {
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      const created = await createFlashcardRequest(input);
+      const updated = [created, ...cards];
+      const now = new Date();
+      setNowMs(now.getTime());
+      setCards(updated);
+      resetQueueState(updated, trackFilter, domainFilter, reviewAhead, now);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to create flashcard."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleUpdateCard = (id: string, input: FlashcardInput) => {
-    const trimmedNote = input.note?.trim();
-    const updated = cards.map((card) =>
-      card.id === id
-        ? {
-            ...card,
-            track: input.track,
-            domain: input.domain.trim(),
-            type: input.type,
-            prompt: input.prompt.trim(),
-            answer: input.answer.trim(),
-            note: trimmedNote ? trimmedNote : undefined,
-          }
-        : card
-    );
-    setCards(updated);
-    saveCards(updated);
+  const handleUpdateCard = async (id: string, input: FlashcardInput) => {
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      const updatedCard = await updateFlashcardRequest(id, input);
+      setCards((prev) =>
+        prev.map((card) => (card.id === id ? updatedCard : card))
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update flashcard."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleDeleteCard = (id: string) => {
-    const updated = cards.filter((card) => card.id !== id);
-    setCards(updated);
-    saveCards(updated);
-    setSessionQueue((prev) => prev.filter((item) => item !== id));
+  const handleDeleteCard = async (id: string) => {
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      await deleteFlashcardRequest(id);
+      setCards((prev) => prev.filter((card) => card.id !== id));
+      setSessionQueue((prev) => prev.filter((item) => item !== id));
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete flashcard."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleResetDeck = () => {
-    const fresh = resetStarterDeck();
-    setCards(fresh);
-    setTrackFilter("ALL");
-    setDomainFilter("ALL");
-    setReviewAhead(false);
-    resetQueueState(fresh, "ALL", "ALL", false);
+  const handleResetDeck = async () => {
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      const data = await resetFlashcardsRequest();
+      const now = new Date();
+      setNowMs(now.getTime());
+      setCards(data.cards);
+      setTodayStats(data.todayStats);
+      setTrackFilter("ALL");
+      setDomainFilter("ALL");
+      setReviewAhead(false);
+      resetQueueState(data.cards, "ALL", "ALL", false, now);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to reset starter deck."
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  if (!mounted) {
+  if (!mounted || loading) {
     return (
       <div className="space-y-6">
         <div className="h-16 border-b border-[var(--border-subtle)] pb-4">
@@ -413,6 +458,31 @@ export function FlashcardWorkspace() {
           </div>
         </dl>
       </section>
+
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--accent-aws)]/40 bg-[var(--surface)] px-4 py-3 text-xs text-[var(--foreground)]"
+        >
+          <span>{error}</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadFromServer()}
+              className="rounded border border-[var(--border-subtle)] px-2.5 py-1 font-medium hover:bg-[var(--surface-muted)]"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="text-[var(--muted)] hover:text-[var(--foreground)]"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Control Strip: Track Tabs, Domain Filter, Mode Switcher */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -519,7 +589,7 @@ export function FlashcardWorkspace() {
           matchInput={matchInput}
           onMatchInputChange={setMatchInput}
           onReveal={() => setRevealed(true)}
-          onRate={handleRate}
+          onRate={(rating) => void handleRate(rating)}
           onNavigate={handleNavigate}
           todayStats={todayStats}
           totalMatchingCards={matchingCards.length}
@@ -536,10 +606,10 @@ export function FlashcardWorkspace() {
           cards={cards}
           nowMs={nowMs}
           initialCreateOpen={openCreateOnManage}
-          onCreateCard={handleCreateCard}
-          onUpdateCard={handleUpdateCard}
-          onDeleteCard={handleDeleteCard}
-          onResetDeck={handleResetDeck}
+          onCreateCard={(input) => void handleCreateCard(input)}
+          onUpdateCard={(id, input) => void handleUpdateCard(id, input)}
+          onDeleteCard={(id) => void handleDeleteCard(id)}
+          onResetDeck={() => void handleResetDeck()}
         />
       )}
     </div>
