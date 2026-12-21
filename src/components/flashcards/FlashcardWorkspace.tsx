@@ -7,10 +7,10 @@ import {
   bulkImportFlashcardsRequest,
   cardActionRequest,
   createFlashcardRequest,
+  deckActionRequest,
   deleteFlashcardRequest,
   fetchFlashcardsData,
   importApkgRequest,
-  resetFlashcardsRequest,
   reviewFlashcardRequest,
   undoReviewRequest,
   updateFlashcardRequest,
@@ -18,6 +18,7 @@ import {
   type CardActionType,
   type CertTrack,
   type DailyReviewStats,
+  type DeckActionPayload,
   type Flashcard,
   type FlashcardInput,
   type PreviousSm2Snapshot,
@@ -105,7 +106,9 @@ export function FlashcardWorkspace() {
   const [trackFilter, setTrackFilter] = useState<TrackFilter>("ALL");
   const [domainFilter, setDomainFilter] = useState<string>("ALL");
   const [viewMode, setViewMode] = useState<ViewMode>("decks");
-  const [openCreateOnManage, setOpenCreateOnManage] = useState(false);
+  const [manageInitialPanel, setManageInitialPanel] = useState<
+    "none" | "create" | "apkg"
+  >("none");
   const [reviewAhead, setReviewAhead] = useState(false);
 
   const [sessionQueue, setSessionQueue] = useState<string[]>([]);
@@ -117,6 +120,9 @@ export function FlashcardWorkspace() {
   const [matchInput, setMatchInput] = useState("");
   const [quickEditOpen, setQuickEditOpen] = useState(false);
   const [lastUndo, setLastUndo] = useState<UndoEntry | null>(null);
+  const [pendingRating, setPendingRating] = useState<RecallRating | null>(null);
+  const [cardTransitionDir, setCardTransitionDir] = useState<1 | -1>(1);
+  const [cardTurnKey, setCardTurnKey] = useState(0);
 
   const resetQueueState = useCallback(
     (
@@ -280,6 +286,8 @@ export function FlashcardWorkspace() {
   const handleNavigate = useCallback(
     (direction: -1 | 1) => {
       if (validQueue.length <= 1) return;
+      setCardTransitionDir(direction);
+      setCardTurnKey((n) => n + 1);
       setQueueIndex(
         (prev) => (prev + direction + validQueue.length) % validQueue.length
       );
@@ -295,6 +303,7 @@ export function FlashcardWorkspace() {
       if (!activeCard || isSubmitting) return;
 
       setIsSubmitting(true);
+      setPendingRating(rating);
       setError(null);
       setNotice(null);
       const wasRelearning = relearningIds.has(activeCard.id);
@@ -332,6 +341,8 @@ export function FlashcardWorkspace() {
           nextRelearning.delete(activeCard.id);
         }
 
+        setCardTransitionDir(1);
+        setCardTurnKey((n) => n + 1);
         setSessionQueue(nextQueue);
         setRelearningIds(nextRelearning);
         setQueueIndex(
@@ -346,6 +357,7 @@ export function FlashcardWorkspace() {
         );
       } finally {
         setIsSubmitting(false);
+        setPendingRating(null);
       }
     },
     [activeCard, isSubmitting, relearningIds, safeIndex, validQueue]
@@ -375,6 +387,8 @@ export function FlashcardWorkspace() {
       const nextQueue = validQueue.filter((id) => id !== restored.id);
       const insertAt = Math.min(nextQueue.length, safeIndex);
       nextQueue.splice(insertAt, 0, restored.id);
+      setCardTransitionDir(-1);
+      setCardTurnKey((n) => n + 1);
       setSessionQueue(nextQueue);
       setQueueIndex(insertAt);
 
@@ -400,6 +414,8 @@ export function FlashcardWorkspace() {
   const handleRemoveFromQueue = useCallback(
     (cardId: string) => {
       const nextQueue = validQueue.filter((id) => id !== cardId);
+      setCardTransitionDir(1);
+      setCardTurnKey((n) => n + 1);
       setSessionQueue(nextQueue);
       setRelearningIds((prev) => {
         const next = new Set(prev);
@@ -672,24 +688,53 @@ export function FlashcardWorkspace() {
     }
   };
 
-  const handleResetDeck = async () => {
+  const handleDeckAction = async (payload: DeckActionPayload) => {
     setError(null);
     setNotice(null);
     setIsSubmitting(true);
     try {
-      const data = await resetFlashcardsRequest();
+      const data = await deckActionRequest(payload);
       const now = new Date();
       setNowMs(now.getTime());
       setCards(data.cards);
       setTodayStats(data.todayStats);
-      setTrackFilter("ALL");
-      setDomainFilter("ALL");
-      setReviewAhead(false);
-      resetQueueState(data.cards, "ALL", "ALL", false, now);
-      setNotice("Deck reset to starter cards.");
+
+      let nextTrack = trackFilter;
+      let nextDomain = domainFilter;
+      let nextReviewAhead = reviewAhead;
+
+      if (payload.action === "clear-all") {
+        nextTrack = "ALL";
+        nextDomain = "ALL";
+        nextReviewAhead = false;
+      } else if (
+        payload.action === "delete-domain" &&
+        trackFilter === payload.track &&
+        domainFilter === payload.domain
+      ) {
+        nextDomain = "ALL";
+      }
+
+      setTrackFilter(nextTrack);
+      setDomainFilter(nextDomain);
+      setReviewAhead(nextReviewAhead);
+      resetQueueState(data.cards, nextTrack, nextDomain, nextReviewAhead, now);
+
+      const label = data.affectedCount === 1 ? "card" : "cards";
+      if (payload.action === "clear-all") {
+        setNotice(`Cleared all ${data.affectedCount} ${label}.`);
+      } else if (payload.action === "delete-domain") {
+        setNotice(
+          `Deleted ${payload.domain} (${data.affectedCount} ${label}).`
+        );
+      } else {
+        setNotice(
+          `Reset progress for ${payload.domain} (${data.affectedCount} ${label}).`
+        );
+      }
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Failed to reset starter deck."
+        err instanceof Error ? err.message : "Failed to update deck."
       );
     } finally {
       setIsSubmitting(false);
@@ -882,7 +927,7 @@ export function FlashcardWorkspace() {
               key={mode.value}
               type="button"
               onClick={() => {
-                setOpenCreateOnManage(false);
+                setManageInitialPanel("none");
                 setQuickEditOpen(false);
                 setViewMode(mode.value);
               }}
@@ -905,8 +950,8 @@ export function FlashcardWorkspace() {
           nowMs={nowMs}
           relearningIds={relearningIds}
           onStudyDeck={handleStudyDeck}
-          onOpenManage={(openCreate) => {
-            setOpenCreateOnManage(Boolean(openCreate));
+          onOpenManage={(panel) => {
+            setManageInitialPanel(panel ?? "none");
             setViewMode("manage");
           }}
         />
@@ -920,6 +965,9 @@ export function FlashcardWorkspace() {
           isRelearning={activeCard ? relearningIds.has(activeCard.id) : false}
           revealed={revealed}
           isSubmitting={isSubmitting}
+          pendingRating={pendingRating}
+          transitionDir={cardTransitionDir}
+          cardTurnKey={cardTurnKey}
           matchInput={matchInput}
           onMatchInputChange={setMatchInput}
           onReveal={() => setRevealed(true)}
@@ -942,7 +990,7 @@ export function FlashcardWorkspace() {
           onClearFilters={handleClearFilters}
           onReviewAhead={handleReviewAhead}
           onOpenAddCard={() => {
-            setOpenCreateOnManage(true);
+            setManageInitialPanel("create");
             setViewMode("manage");
           }}
         />
@@ -953,14 +1001,14 @@ export function FlashcardWorkspace() {
           cards={cards}
           nowMs={nowMs}
           isSubmitting={isSubmitting}
-          initialCreateOpen={openCreateOnManage}
+          initialPanel={manageInitialPanel}
           onCreateCard={handleCreateCard}
           onUpdateCard={handleUpdateCard}
           onDeleteCard={handleDeleteCard}
           onCardAction={handleCardAction}
           onBulkImport={handleBulkImport}
           onApkgImport={handleApkgImport}
-          onResetDeck={handleResetDeck}
+          onDeckAction={handleDeckAction}
         />
       )}
     </div>

@@ -37,6 +37,9 @@ interface ReviewCardStageProps {
   isRelearning: boolean;
   revealed: boolean;
   isSubmitting: boolean;
+  pendingRating: RecallRating | null;
+  transitionDir: 1 | -1;
+  cardTurnKey: number;
   matchInput: string;
   onMatchInputChange: (value: string) => void;
   onReveal: () => void;
@@ -61,28 +64,53 @@ const RATING_OPTIONS: Array<{
   rating: RecallRating;
   label: string;
   accentClass: string;
+  selectedClass: string;
 }> = [
   {
     rating: 1,
     label: "Again",
     accentClass: "hover:border-[var(--accent-aws)]",
+    selectedClass: "border-[var(--accent-aws)] bg-[var(--surface-muted)]",
   },
   {
     rating: 2,
     label: "Hard",
     accentClass: "hover:border-[var(--foreground)]",
+    selectedClass: "border-[var(--foreground)] bg-[var(--surface-muted)]",
   },
   {
     rating: 3,
     label: "Good",
     accentClass: "hover:border-[var(--accent-ccna)]",
+    selectedClass: "border-[var(--accent-ccna)] bg-[var(--surface-muted)]",
   },
   {
     rating: 4,
     label: "Easy",
     accentClass: "hover:border-[var(--accent-drill)]",
+    selectedClass: "border-[var(--accent-drill)] bg-[var(--surface-muted)]",
   },
 ];
+
+const CARD_VARIANTS = {
+  enter: (dir: 1 | -1) => ({ opacity: 0, x: dir * 18 }),
+  center: {
+    opacity: 1,
+    x: 0,
+    transition: { duration: 0.16, ease: [0.22, 1, 0.36, 1] as const },
+  },
+  exit: (dir: 1 | -1) => ({
+    opacity: 0,
+    x: dir * -18,
+    transition: { duration: 0.11, ease: [0.4, 0, 1, 1] as const },
+  }),
+};
+
+const REDUCED_CARD_VARIANTS = {
+  enter: { opacity: 0 },
+  center: { opacity: 1, transition: { duration: 0.1 } },
+  exit: { opacity: 0, transition: { duration: 0.08 } },
+};
 
 function cardTypeLabel(type: CardType): string {
   if (type === "match") return "CLI / Service Match";
@@ -324,6 +352,9 @@ export function ReviewCardStage({
   isRelearning,
   revealed,
   isSubmitting,
+  pendingRating,
+  transitionDir,
+  cardTurnKey,
   matchInput,
   onMatchInputChange,
   onReveal,
@@ -345,26 +376,39 @@ export function ReviewCardStage({
 }: ReviewCardStageProps) {
   const prefersReduced = useReducedMotion();
 
-  const undoBanner = lastUndoLabel ? (
-    <div className="mx-auto flex max-w-2xl items-center justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs">
-      <span className="truncate text-[var(--muted)]">{lastUndoLabel}</span>
-      <button
-        type="button"
-        onClick={onUndo}
-        disabled={isSubmitting}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--border-subtle)] px-2.5 py-1 font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-muted)] disabled:opacity-50"
-      >
-        <Undo2 className="h-3.5 w-3.5" />
-        <span>Undo</span>
-        <kbd className="font-mono text-[10px] text-[var(--muted)]">Z</kbd>
-      </button>
+  const undoSlot = (
+    <div className="mx-auto flex min-h-[38px] max-w-2xl items-center">
+      <AnimatePresence initial={false}>
+        {lastUndoLabel && (
+          <motion.div
+            key="undo-banner"
+            initial={prefersReduced ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="flex w-full items-center justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs"
+          >
+            <span className="truncate text-[var(--muted)]">{lastUndoLabel}</span>
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={isSubmitting}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[var(--border-subtle)] px-2.5 py-1 font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-muted)] disabled:opacity-50"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              <span>Undo</span>
+              <kbd className="font-mono text-[10px] text-[var(--muted)]">Z</kbd>
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
-  ) : null;
+  );
 
   if (!card) {
     return (
       <div className="space-y-3">
-        {undoBanner}
+        {undoSlot}
         <div className="mx-auto max-w-2xl rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] p-6 sm:p-8">
           <div className="space-y-2">
             <p className="font-mono text-xs uppercase tracking-wider text-[var(--accent-drill)]">
@@ -458,9 +502,18 @@ export function ReviewCardStage({
 
   return (
     <div className="mx-auto max-w-2xl space-y-3">
-      {undoBanner}
+      {undoSlot}
 
-      <article className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)]">
+      <AnimatePresence mode="wait" initial={false} custom={transitionDir}>
+        <motion.article
+          key={`${card.id}-${cardTurnKey}`}
+          custom={transitionDir}
+          variants={prefersReduced ? REDUCED_CARD_VARIANTS : CARD_VARIANTS}
+          initial="enter"
+          animate="center"
+          exit="exit"
+          className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)]"
+        >
         {/* Card Metadata & Anki Actions Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-muted)]/55 px-4 py-2.5 sm:px-6">
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -634,18 +687,14 @@ export function ReviewCardStage({
             </div>
 
             {/* Split-Sheet Answer Reveal */}
-            <AnimatePresence initial={false}>
-              {revealed && (
-                <motion.div
-                  key={`${card.id}-reveal`}
-                  initial={prefersReduced ? false : { opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={
-                    prefersReduced ? { opacity: 0 } : { opacity: 0, y: -4 }
-                  }
-                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                  className="border-t border-[var(--border-subtle)] bg-[var(--surface-muted)]/35 px-4 py-5 sm:px-6 sm:py-6"
-                >
+            {revealed && (
+              <motion.div
+                key={`${card.id}-${cardTurnKey}-reveal`}
+                initial={prefersReduced ? false : { opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+                className="border-t border-[var(--border-subtle)] bg-[var(--surface-muted)]/35 px-4 py-5 sm:px-6 sm:py-6"
+              >
                   {hasTypedAttempt && (
                     <div className="mb-4 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] p-3.5">
                       <div className="flex items-center justify-between gap-2">
@@ -706,41 +755,56 @@ export function ReviewCardStage({
                       Rate Recall
                     </p>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                      {RATING_OPTIONS.map(({ rating, label, accentClass }) => {
-                        const preview = scheduleNextReview(
-                          sm2State,
-                          rating
-                        ).label;
-                        return (
-                          <button
-                            key={rating}
-                            type="button"
-                            disabled={isSubmitting}
-                            onClick={() => onRate(rating)}
-                            className={`flex min-h-[52px] flex-col items-start justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 text-left transition-colors hover:bg-[var(--surface-muted)]/60 disabled:opacity-50 ${accentClass}`}
-                          >
-                            <div className="flex w-full items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-[var(--foreground)]">
-                                {label}
+                      {RATING_OPTIONS.map(
+                        ({ rating, label, accentClass, selectedClass }) => {
+                          const preview = scheduleNextReview(
+                            sm2State,
+                            rating
+                          ).label;
+                          const isSelected = pendingRating === rating;
+                          const isDimmed =
+                            pendingRating !== null && !isSelected;
+                          return (
+                            <button
+                              key={rating}
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() => onRate(rating)}
+                              className={`flex min-h-[52px] flex-col items-start justify-between rounded-md border bg-[var(--surface)] px-3 py-2 text-left transition-[transform,colors,opacity] duration-150 active:scale-[0.98] ${
+                                isSelected
+                                  ? selectedClass
+                                  : `border-[var(--border-subtle)] hover:bg-[var(--surface-muted)]/60 ${accentClass}`
+                              } ${
+                                isDimmed
+                                  ? "opacity-45"
+                                  : pendingRating === null
+                                    ? "disabled:opacity-50"
+                                    : ""
+                              }`}
+                            >
+                              <div className="flex w-full items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-[var(--foreground)]">
+                                  {label}
+                                </span>
+                                <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--surface-muted)]/70 px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                                  {rating}
+                                </kbd>
+                              </div>
+                              <span className="mt-1 font-mono text-[11px] tabular-nums text-[var(--muted)]">
+                                {preview}
                               </span>
-                              <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--surface-muted)]/70 px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
-                                {rating}
-                              </kbd>
-                            </div>
-                            <span className="mt-1 font-mono text-[11px] tabular-nums text-[var(--muted)]">
-                              {preview}
-                            </span>
-                          </button>
-                        );
-                      })}
+                            </button>
+                          );
+                        }
+                      )}
                     </div>
                   </div>
                 </motion.div>
-              )}
-            </AnimatePresence>
+            )}
           </>
         )}
-      </article>
+        </motion.article>
+      </AnimatePresence>
 
       {/* Keyboard Legend */}
       <p className="text-center font-mono text-[11px] text-[var(--muted)]">

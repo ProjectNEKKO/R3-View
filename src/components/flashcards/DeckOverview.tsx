@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Plus } from "lucide-react";
+import { ArrowRight, Plus, Upload } from "lucide-react";
 import { classifyCardBucket } from "@/lib/sm2";
 import type { CertTrack, Flashcard } from "@/lib/flashcards-store";
 
@@ -9,7 +9,7 @@ interface DeckOverviewProps {
   nowMs: number;
   relearningIds: Set<string>;
   onStudyDeck: (track: "ALL" | CertTrack, domain: string) => void;
-  onOpenManage: (openCreate?: boolean) => void;
+  onOpenManage: (panel?: "none" | "create" | "apkg") => void;
 }
 
 interface BucketCounts {
@@ -126,7 +126,7 @@ export function DeckOverview({
           </button>
           <button
             type="button"
-            onClick={() => onOpenManage(true)}
+            onClick={() => onOpenManage("create")}
             className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-muted)]"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -151,8 +151,28 @@ export function DeckOverview({
         </div>
 
         {cards.length === 0 ? (
-          <div className="px-4 py-10 text-center text-sm text-[var(--muted)]">
-            No flashcards yet. Add a card or reset the starter deck in Manage Deck.
+          <div className="space-y-4 px-4 py-10 text-center">
+            <p className="text-sm text-[var(--muted)]">
+              No flashcards yet. Import an Anki <span className="font-mono">.apkg</span> deck or create your first card.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenManage("apkg")}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md bg-[var(--foreground)] px-4 py-2 text-xs font-medium text-[var(--surface)] transition-opacity hover:opacity-90"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>Import .apkg</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenManage("create")}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-muted)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New Card</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-subtle)]">

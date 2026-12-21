@@ -6,7 +6,6 @@ import type {
 import { extractClozeSummary, hasClozeTokens } from "@/lib/cloze";
 import { MIN_EASE_FACTOR, type RecallRating } from "@/lib/sm2";
 import {
-  STARTER_DECK_SEEDS,
   getTodayKey,
   type CardActionType,
   type CardType,
@@ -278,28 +277,4 @@ export async function getTodayStats(
     reviewedCount,
     againCount,
   };
-}
-
-export async function ensureStarterDeckIfEmpty(
-  prisma: PrismaClient,
-  now = new Date()
-): Promise<void> {
-  const [cardCount, reviewCount] = await Promise.all([
-    prisma.flashcard.count(),
-    prisma.reviewLog.count(),
-  ]);
-
-  if (cardCount === 0 && reviewCount === 0) {
-    await prisma.flashcard.createMany({
-      data: STARTER_DECK_SEEDS.map((seed) => ({
-        track: seed.track,
-        domain: seed.domain,
-        type: seed.type,
-        prompt: seed.prompt,
-        answer: seed.answer,
-        note: seed.note ?? null,
-        nextReviewAt: now,
-      })),
-    });
-  }
 }

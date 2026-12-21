@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import {
   apiError,
-  ensureStarterDeckIfEmpty,
   getTodayStats,
   serializeFlashcard,
   validateFlashcardInput,
@@ -12,7 +11,6 @@ export async function GET() {
   try {
     const prisma = getPrisma();
     const now = new Date();
-    await ensureStarterDeckIfEmpty(prisma, now);
 
     const [rows, todayStats] = await Promise.all([
       prisma.flashcard.findMany({ orderBy: { createdAt: "desc" } }),

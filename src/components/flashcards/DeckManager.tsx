@@ -11,12 +11,12 @@ import {
   History,
   Pencil,
   Plus,
-  RotateCcw,
   Search,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
+import { ConfirmDialog } from "@/components/flashcards/ConfirmDialog";
 import { stripMediaTokens } from "@/lib/card-content";
 import { extractClozeSummary, hasClozeTokens } from "@/lib/cloze";
 import { exportCardsToTsv, parseBulkCards } from "@/lib/flashcards-import";
@@ -30,6 +30,7 @@ import {
   type CardActionType,
   type CardType,
   type CertTrack,
+  type DeckActionPayload,
   type Flashcard,
   type FlashcardInput,
 } from "@/lib/flashcards-store";
@@ -38,14 +39,24 @@ interface DeckManagerProps {
   cards: Flashcard[];
   nowMs: number;
   isSubmitting: boolean;
-  initialCreateOpen?: boolean;
+  initialPanel?: "none" | "create" | "apkg";
   onCreateCard: (input: FlashcardInput) => Promise<void>;
   onUpdateCard: (id: string, input: FlashcardInput) => Promise<void>;
   onDeleteCard: (id: string) => Promise<void>;
   onCardAction: (id: string, action: CardActionType) => Promise<void>;
   onBulkImport: (items: FlashcardInput[]) => Promise<boolean>;
   onApkgImport: (file: File, options: ApkgImportOptions) => Promise<boolean>;
-  onResetDeck: () => Promise<void>;
+  onDeckAction: (payload: DeckActionPayload) => Promise<void>;
+}
+
+interface PendingConfirm {
+  eyebrow: string;
+  title: string;
+  description: string;
+  detail?: string;
+  confirmLabel: string;
+  tone: "danger" | "default";
+  run: () => void;
 }
 
 const MAX_APKG_CLIENT_BYTES = 50 * 1024 * 1024;
@@ -101,18 +112,21 @@ export function DeckManager({
   cards,
   nowMs,
   isSubmitting,
-  initialCreateOpen = false,
+  initialPanel = "none",
   onCreateCard,
   onUpdateCard,
   onDeleteCard,
   onCardAction,
   onBulkImport,
   onApkgImport,
-  onResetDeck,
+  onDeckAction,
 }: DeckManagerProps) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [formOpen, setFormOpen] = useState(initialCreateOpen);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
+    null
+  );
+  const [formOpen, setFormOpen] = useState(initialPanel === "create");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FlashcardInput>(EMPTY_FORM);
   const [error, setError] = useState<string | null>(null);
@@ -121,8 +135,10 @@ export function DeckManager({
   );
   const formRef = useRef<HTMLFormElement | null>(null);
 
-  const [importOpen, setImportOpen] = useState(false);
-  const [importTab, setImportTab] = useState<"text" | "apkg">("text");
+  const [importOpen, setImportOpen] = useState(initialPanel === "apkg");
+  const [importTab, setImportTab] = useState<"text" | "apkg">(
+    initialPanel === "apkg" ? "apkg" : "text"
+  );
   const [importTrack, setImportTrack] = useState<CertTrack>("CCNA");
   const [importDomain, setImportDomain] = useState(DEFAULT_DOMAINS.CCNA[0]);
   const [importType, setImportType] = useState<CardType>("standard");
@@ -309,38 +325,96 @@ export function DeckManager({
   };
 
   const handleDelete = (card: Flashcard) => {
-    if (
-      window.confirm(
-        `Delete this ${card.track} card?\n\n"${card.prompt.slice(0, 80)}"`
-      )
-    ) {
-      void onDeleteCard(card.id);
-      if (editingId === card.id) {
-        closeForm();
-      }
-    }
+    const preview = stripMediaTokens(card.prompt);
+    setPendingConfirm({
+      eyebrow: "Delete Card",
+      title: "Delete this flashcard?",
+      description:
+        "This card and its review history will be permanently removed.",
+      detail: preview.length > 140 ? `${preview.slice(0, 140)}…` : preview,
+      confirmLabel: "Delete Card",
+      tone: "danger",
+      run: () => {
+        void onDeleteCard(card.id);
+        if (editingId === card.id) {
+          closeForm();
+        }
+      },
+    });
   };
 
   const handleResetProgress = (card: Flashcard) => {
-    if (
-      window.confirm(
-        `Reset review progress for this ${card.track} card back to New?`
-      )
-    ) {
-      void onCardAction(card.id, "reset");
-    }
+    const preview = stripMediaTokens(card.prompt);
+    setPendingConfirm({
+      eyebrow: "Reset Progress",
+      title: "Reset card progress to New?",
+      description:
+        "Its interval, ease factor, lapses, and repetitions will reset to defaults.",
+      detail: preview.length > 140 ? `${preview.slice(0, 140)}…` : preview,
+      confirmLabel: "Reset Progress",
+      tone: "default",
+      run: () => {
+        void onCardAction(card.id, "reset");
+      },
+    });
   };
 
-  const handleReset = () => {
-    if (
-      window.confirm(
-        "Reset deck to the starter CCNA & AWS deck? Your custom cards and review progress will be replaced."
-      )
-    ) {
-      void onResetDeck();
-      closeForm();
-      setImportOpen(false);
-    }
+  const handleClearAllRequest = () => {
+    const label = cards.length === 1 ? "card" : "cards";
+    setPendingConfirm({
+      eyebrow: "Clear Deck",
+      title: "Delete all flashcards?",
+      description:
+        "Every flashcard, review log, and imported media file will be permanently deleted. This cannot be undone.",
+      detail: `${cards.length} total ${label}`,
+      confirmLabel: "Clear All Cards",
+      tone: "danger",
+      run: () => {
+        void onDeckAction({ action: "clear-all" });
+        closeForm();
+        setImportOpen(false);
+      },
+    });
+  };
+
+  const handleResetDomainProgress = (
+    track: CertTrack,
+    domain: string,
+    count: number
+  ) => {
+    const label = count === 1 ? "card" : "cards";
+    setPendingConfirm({
+      eyebrow: "Reset Domain",
+      title: "Reset progress for this domain?",
+      description:
+        "All cards in this domain will return to New with default scheduling and unsuspended status.",
+      detail: `${domain} · ${count} ${label}`,
+      confirmLabel: "Reset Domain",
+      tone: "default",
+      run: () => {
+        void onDeckAction({ action: "reset-domain", track, domain });
+      },
+    });
+  };
+
+  const handleDeleteDomain = (
+    track: CertTrack,
+    domain: string,
+    count: number
+  ) => {
+    const label = count === 1 ? "card" : "cards";
+    setPendingConfirm({
+      eyebrow: "Delete Domain",
+      title: "Delete this domain?",
+      description:
+        "All cards and review history inside this domain will be permanently removed. This cannot be undone.",
+      detail: `${domain} · ${count} ${label}`,
+      confirmLabel: "Delete Domain",
+      tone: "danger",
+      run: () => {
+        void onDeckAction({ action: "delete-domain", track, domain });
+      },
+    });
   };
 
   const handleExportTsv = () => {
@@ -559,12 +633,12 @@ export function DeckManager({
           </button>
           <button
             type="button"
-            onClick={handleReset}
-            disabled={isSubmitting}
-            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--muted)] transition-colors hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)] disabled:opacity-40"
+            onClick={handleClearAllRequest}
+            disabled={cards.length === 0 || isSubmitting}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--muted)] transition-colors hover:border-[var(--accent-aws)] hover:text-[var(--accent-aws)] disabled:opacity-40"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset Starter</span>
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Clear All</span>
           </button>
         </div>
       </div>
@@ -1302,10 +1376,44 @@ export function DeckManager({
         </div>
 
         {filteredCards.length === 0 ? (
-          <div className="px-4 py-8 text-center text-sm text-[var(--muted)]">
-            {search
-              ? `No cards match "${search}".`
-              : "No cards in this view."}
+          <div className="space-y-4 px-4 py-10 text-center">
+            <p className="text-sm text-[var(--muted)]">
+              {cards.length === 0 ? (
+                <>
+                  No flashcards yet. Import an Anki{" "}
+                  <span className="font-mono">.apkg</span> deck or create a card
+                  to begin.
+                </>
+              ) : search ? (
+                `No cards match "${search}".`
+              ) : (
+                "No cards in this view."
+              )}
+            </p>
+            {cards.length === 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeForm();
+                    setImportTab("apkg");
+                    setImportOpen(true);
+                  }}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md bg-[var(--foreground)] px-4 py-2 text-xs font-medium text-[var(--surface)] transition-opacity hover:opacity-90"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Import .apkg</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openNewForm}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-muted)]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>New Card</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-subtle)]">
@@ -1376,15 +1484,49 @@ export function DeckManager({
                             </span>
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() => openNewFormFor(group.track, domain)}
-                            aria-label={`Add card to ${group.track} / ${domain}`}
-                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--muted)] transition-colors hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
-                          >
-                            <Plus className="h-3 w-3" />
-                            <span>Add</span>
-                          </button>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openNewFormFor(group.track, domain)}
+                              aria-label={`Add card to ${group.track} / ${domain}`}
+                              className="inline-flex h-8 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--muted)] transition-colors hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
+                            >
+                              <Plus className="h-3 w-3" />
+                              <span>Add</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() =>
+                                handleResetDomainProgress(
+                                  group.track,
+                                  domain,
+                                  items.length
+                                )
+                              }
+                              aria-label={`Reset progress for ${group.track} / ${domain}`}
+                              title="Reset domain progress"
+                              className="inline-flex h-8 w-8 items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--surface)] text-[var(--muted)] transition-colors hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)] disabled:opacity-40"
+                            >
+                              <History className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() =>
+                                handleDeleteDomain(
+                                  group.track,
+                                  domain,
+                                  items.length
+                                )
+                              }
+                              aria-label={`Delete domain ${group.track} / ${domain}`}
+                              title="Delete domain"
+                              className="inline-flex h-8 w-8 items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--surface)] text-[var(--muted)] transition-colors hover:border-[var(--accent-aws)] hover:text-[var(--accent-aws)] disabled:opacity-40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
 
                         {isExpanded && (
@@ -1541,6 +1683,23 @@ export function DeckManager({
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        eyebrow={pendingConfirm?.eyebrow ?? ""}
+        title={pendingConfirm?.title ?? ""}
+        description={pendingConfirm?.description ?? ""}
+        detail={pendingConfirm?.detail}
+        confirmLabel={pendingConfirm?.confirmLabel ?? "Confirm"}
+        tone={pendingConfirm?.tone ?? "default"}
+        isSubmitting={isSubmitting}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          const action = pendingConfirm?.run;
+          setPendingConfirm(null);
+          action?.();
+        }}
+      />
     </div>
   );
 }
