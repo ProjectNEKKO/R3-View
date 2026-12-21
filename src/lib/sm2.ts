@@ -124,6 +124,49 @@ export function isCardDue(
   return state.nextReviewAt.getTime() <= now.getTime();
 }
 
+export type CardBucket =
+  | "new"
+  | "learning"
+  | "due"
+  | "scheduled"
+  | "suspended";
+
+/** Classify a card into Anki-style review buckets for counters and deck trees. */
+export function classifyCardBucket(
+  card: {
+    suspended?: boolean;
+    repetitions: number;
+    lapses?: number;
+    nextReviewAt: Date;
+  },
+  now = new Date(),
+  isRelearningInSession = false
+): CardBucket {
+  if (card.suspended) return "suspended";
+  if (
+    isRelearningInSession ||
+    (card.repetitions === 0 && (card.lapses ?? 0) > 0)
+  ) {
+    return "learning";
+  }
+  if (card.repetitions === 0) return "new";
+  if (isCardDue({ nextReviewAt: card.nextReviewAt }, now)) return "due";
+  return "scheduled";
+}
+
+/** Return local start of tomorrow (00:00:00.000) for burying cards. */
+export function getStartOfTomorrow(now = new Date()): Date {
+  return new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + 1,
+    0,
+    0,
+    0,
+    0
+  );
+}
+
 /** Normalize typed CLI or service input for forgiving comparison. */
 export function normalizeMatchInput(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();

@@ -37,6 +37,14 @@ export async function POST(request: Request, context: RouteContext) {
       return apiError(404, "NOT_FOUND", "Flashcard not found.");
     }
 
+    const previousState = {
+      intervalDays: existing.intervalDays,
+      easeFactor: existing.easeFactor,
+      repetitions: existing.repetitions,
+      lapses: existing.lapses,
+      nextReviewAt: existing.nextReviewAt.toISOString(),
+    };
+
     const now = new Date();
     const result = scheduleNextReview(
       {
@@ -49,13 +57,14 @@ export async function POST(request: Request, context: RouteContext) {
       now
     );
 
-    const [updated] = await prisma.$transaction([
+    const [updated, log] = await prisma.$transaction([
       prisma.flashcard.update({
         where: { id },
         data: {
           intervalDays: result.intervalDays,
           easeFactor: result.easeFactor,
           repetitions: result.repetitions,
+          lapses: parsed.rating === 1 ? existing.lapses + 1 : existing.lapses,
           nextReviewAt: result.nextReviewAt,
         },
       }),
@@ -77,6 +86,8 @@ export async function POST(request: Request, context: RouteContext) {
         nextReviewAt: result.nextReviewAt.toISOString(),
       },
       todayStats,
+      reviewLogId: log.id,
+      previousState,
     });
   } catch (error) {
     console.error("POST /api/flashcards/[id]/review error:", error);

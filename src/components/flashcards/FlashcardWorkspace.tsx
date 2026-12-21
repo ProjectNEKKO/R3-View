@@ -2,24 +2,45 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { isCardDue, type RecallRating } from "@/lib/sm2";
+import { classifyCardBucket, isCardDue, type RecallRating } from "@/lib/sm2";
 import {
+  bulkImportFlashcardsRequest,
+  cardActionRequest,
   createFlashcardRequest,
   deleteFlashcardRequest,
   fetchFlashcardsData,
   resetFlashcardsRequest,
   reviewFlashcardRequest,
+  undoReviewRequest,
   updateFlashcardRequest,
+  type CardActionType,
   type CertTrack,
   type DailyReviewStats,
   type Flashcard,
   type FlashcardInput,
+  type PreviousSm2Snapshot,
 } from "@/lib/flashcards-store";
+import { DeckOverview } from "@/components/flashcards/DeckOverview";
 import { ReviewCardStage } from "@/components/flashcards/ReviewCardStage";
 import { DeckManager } from "@/components/flashcards/DeckManager";
 
 type TrackFilter = "ALL" | CertTrack;
-type ViewMode = "review" | "manage";
+type ViewMode = "decks" | "review" | "manage";
+
+interface UndoEntry {
+  cardId: string;
+  reviewLogId: string;
+  previousState: PreviousSm2Snapshot;
+  wasRelearning: boolean;
+  label: string;
+}
+
+const RATING_LABELS: Record<RecallRating, string> = {
+  1: "Again",
+  2: "Hard",
+  3: "Good",
+  4: "Easy",
+};
 
 const TRACK_TABS: Array<{ value: TrackFilter; label: string }> = [
   { value: "ALL", label: "All Tracks" },
@@ -35,6 +56,7 @@ function buildQueueIds(
   now = new Date()
 ): string[] {
   const matching = cards.filter((card) => {
+    if (card.suspended) return false;
     if (trackFilter !== "ALL" && card.track !== trackFilter) return false;
     if (domainFilter !== "ALL" && card.domain !== domainFilter) return false;
     return true;
@@ -46,9 +68,12 @@ function buildQueueIds(
         isCardDue({ nextReviewAt: new Date(card.nextReviewAt) }, now)
       );
 
-  // Due/reviewed cards sorted oldest-due first, then brand-new cards
+  // Learning/relearning first, then due review cards oldest-first, then brand-new cards
   return [...eligible]
     .sort((a, b) => {
+      const aLearn = a.repetitions === 0 && a.lapses > 0;
+      const bLearn = b.repetitions === 0 && b.lapses > 0;
+      if (aLearn !== bLearn) return aLearn ? -1 : 1;
       if (a.repetitions === 0 && b.repetitions > 0) return 1;
       if (a.repetitions > 0 && b.repetitions === 0) return -1;
       return (
@@ -64,6 +89,7 @@ export function FlashcardWorkspace() {
   const [mounted, setMounted] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [nowMs, setNowMs] = useState(0);
 
@@ -76,7 +102,7 @@ export function FlashcardWorkspace() {
 
   const [trackFilter, setTrackFilter] = useState<TrackFilter>("ALL");
   const [domainFilter, setDomainFilter] = useState<string>("ALL");
-  const [viewMode, setViewMode] = useState<ViewMode>("review");
+  const [viewMode, setViewMode] = useState<ViewMode>("decks");
   const [openCreateOnManage, setOpenCreateOnManage] = useState(false);
   const [reviewAhead, setReviewAhead] = useState(false);
 
@@ -87,6 +113,8 @@ export function FlashcardWorkspace() {
   const [queueIndex, setQueueIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [matchInput, setMatchInput] = useState("");
+  const [quickEditOpen, setQuickEditOpen] = useState(false);
+  const [lastUndo, setLastUndo] = useState<UndoEntry | null>(null);
 
   const resetQueueState = useCallback(
     (
@@ -103,6 +131,8 @@ export function FlashcardWorkspace() {
       setQueueIndex(0);
       setRevealed(false);
       setMatchInput("");
+      setQuickEditOpen(false);
+      setLastUndo(null);
     },
     []
   );
@@ -121,6 +151,8 @@ export function FlashcardWorkspace() {
       setQueueIndex(0);
       setRevealed(false);
       setMatchInput("");
+      setQuickEditOpen(false);
+      setLastUndo(null);
     } catch (err) {
       setError(
         err instanceof Error
@@ -148,8 +180,9 @@ export function FlashcardWorkspace() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [cards, trackFilter]);
 
-  const matchingCards = useMemo(() => {
+  const matchingActiveCards = useMemo(() => {
     return cards.filter((card) => {
+      if (card.suspended) return false;
       if (trackFilter !== "ALL" && card.track !== trackFilter) return false;
       if (domainFilter !== "ALL" && card.domain !== domainFilter) return false;
       return true;
@@ -157,20 +190,33 @@ export function FlashcardWorkspace() {
   }, [cards, trackFilter, domainFilter]);
 
   const telemetry = useMemo(() => {
-    if (!mounted || nowMs === 0) return { dueCount: 0, newCount: 0 };
-    const now = new Date(nowMs);
-    let dueCount = 0;
-    let newCount = 0;
-    for (const card of matchingCards) {
-      if (card.repetitions === 0) {
-        newCount += 1;
-      }
-      if (isCardDue({ nextReviewAt: new Date(card.nextReviewAt) }, now)) {
-        dueCount += 1;
-      }
+    if (!mounted || nowMs === 0) {
+      return { newCount: 0, learningCount: 0, dueCount: 0 };
     }
-    return { dueCount, newCount };
-  }, [matchingCards, mounted, nowMs]);
+    const now = new Date(nowMs);
+    let newCount = 0;
+    let learningCount = 0;
+    let dueCount = 0;
+    const scope = viewMode === "review" ? matchingActiveCards : cards;
+
+    for (const card of scope) {
+      const bucket = classifyCardBucket(
+        {
+          suspended: card.suspended,
+          repetitions: card.repetitions,
+          lapses: card.lapses,
+          nextReviewAt: new Date(card.nextReviewAt),
+        },
+        now,
+        relearningIds.has(card.id)
+      );
+      if (bucket === "new") newCount += 1;
+      else if (bucket === "learning") learningCount += 1;
+      else if (bucket === "due") dueCount += 1;
+    }
+
+    return { newCount, learningCount, dueCount };
+  }, [cards, matchingActiveCards, mounted, nowMs, relearningIds, viewMode]);
 
   const cardById = useMemo(
     () => new Map(cards.map((card) => [card.id, card])),
@@ -178,7 +224,11 @@ export function FlashcardWorkspace() {
   );
 
   const validQueue = useMemo(
-    () => sessionQueue.filter((id) => cardById.has(id)),
+    () =>
+      sessionQueue.filter((id) => {
+        const card = cardById.get(id);
+        return Boolean(card && !card.suspended);
+      }),
     [sessionQueue, cardById]
   );
 
@@ -186,6 +236,19 @@ export function FlashcardWorkspace() {
     validQueue.length === 0 ? 0 : Math.min(queueIndex, validQueue.length - 1);
   const activeCard =
     validQueue.length > 0 ? (cardById.get(validQueue[safeIndex]) ?? null) : null;
+
+  const handleStudyDeck = (track: TrackFilter, domain: string) => {
+    const now = new Date();
+    setNowMs(now.getTime());
+    const dueIds = buildQueueIds(cards, track, domain, false, now);
+    const shouldReviewAhead = dueIds.length === 0;
+    setTrackFilter(track);
+    setDomainFilter(domain);
+    setReviewAhead(shouldReviewAhead);
+    setNotice(null);
+    resetQueueState(cards, track, domain, shouldReviewAhead, now);
+    setViewMode("review");
+  };
 
   const handleTrackChange = (nextTrack: TrackFilter) => {
     setTrackFilter(nextTrack);
@@ -220,6 +283,7 @@ export function FlashcardWorkspace() {
       );
       setRevealed(false);
       setMatchInput("");
+      setQuickEditOpen(false);
     },
     [validQueue.length]
   );
@@ -230,9 +294,16 @@ export function FlashcardWorkspace() {
 
       setIsSubmitting(true);
       setError(null);
+      setNotice(null);
+      const wasRelearning = relearningIds.has(activeCard.id);
       try {
-        const { card: updatedCard, result, todayStats: nextStats } =
-          await reviewFlashcardRequest(activeCard.id, rating);
+        const {
+          card: updatedCard,
+          result,
+          todayStats: nextStats,
+          reviewLogId,
+          previousState,
+        } = await reviewFlashcardRequest(activeCard.id, rating);
 
         const now = new Date();
         setNowMs(now.getTime());
@@ -240,6 +311,13 @@ export function FlashcardWorkspace() {
           prev.map((card) => (card.id === updatedCard.id ? updatedCard : card))
         );
         setTodayStats(nextStats);
+        setLastUndo({
+          cardId: activeCard.id,
+          reviewLogId,
+          previousState,
+          wasRelearning,
+          label: `Rated ${RATING_LABELS[rating]} (${result.label})`,
+        });
 
         // Update active session queue (Anki-style intra-session re-queue on Again)
         const nextQueue = validQueue.filter((_, idx) => idx !== safeIndex);
@@ -259,6 +337,7 @@ export function FlashcardWorkspace() {
         );
         setRevealed(false);
         setMatchInput("");
+        setQuickEditOpen(false);
       } catch (err) {
         setError(
           err instanceof Error ? err.message : "Failed to save review."
@@ -270,23 +349,149 @@ export function FlashcardWorkspace() {
     [activeCard, isSubmitting, relearningIds, safeIndex, validQueue]
   );
 
-  // Keyboard-first study shortcuts: Space to reveal, 1-4 to rate, Left/Right to browse
+  const handleUndo = useCallback(async () => {
+    if (!lastUndo || isSubmitting) return;
+
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const { card: restored, todayStats: nextStats } = await undoReviewRequest(
+        lastUndo.cardId,
+        {
+          reviewLogId: lastUndo.reviewLogId,
+          previousState: lastUndo.previousState,
+        }
+      );
+
+      const now = new Date();
+      setNowMs(now.getTime());
+      setCards((prev) =>
+        prev.map((card) => (card.id === restored.id ? restored : card))
+      );
+      setTodayStats(nextStats);
+
+      const nextQueue = validQueue.filter((id) => id !== restored.id);
+      const insertAt = Math.min(nextQueue.length, safeIndex);
+      nextQueue.splice(insertAt, 0, restored.id);
+      setSessionQueue(nextQueue);
+      setQueueIndex(insertAt);
+
+      setRelearningIds((prev) => {
+        const next = new Set(prev);
+        if (lastUndo.wasRelearning) next.add(restored.id);
+        else next.delete(restored.id);
+        return next;
+      });
+
+      setRevealed(false);
+      setMatchInput("");
+      setQuickEditOpen(false);
+      setLastUndo(null);
+      setNotice("Last review undone.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to undo review.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  }, [isSubmitting, lastUndo, safeIndex, validQueue]);
+
+  const handleRemoveFromQueue = useCallback(
+    (cardId: string) => {
+      const nextQueue = validQueue.filter((id) => id !== cardId);
+      setSessionQueue(nextQueue);
+      setRelearningIds((prev) => {
+        const next = new Set(prev);
+        next.delete(cardId);
+        return next;
+      });
+      setQueueIndex(
+        nextQueue.length === 0 ? 0 : Math.min(safeIndex, nextQueue.length - 1)
+      );
+      setRevealed(false);
+      setMatchInput("");
+      setQuickEditOpen(false);
+    },
+    [safeIndex, validQueue]
+  );
+
+  const handleCardAction = useCallback(
+    async (id: string, action: CardActionType) => {
+      if (isSubmitting) return;
+      setIsSubmitting(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const updated = await cardActionRequest(id, action);
+        const now = new Date();
+        setNowMs(now.getTime());
+        setCards((prev) =>
+          prev.map((card) => (card.id === updated.id ? updated : card))
+        );
+        if (action === "bury") {
+          handleRemoveFromQueue(id);
+          setNotice("Card buried until tomorrow.");
+        } else if (action === "suspend") {
+          handleRemoveFromQueue(id);
+          setNotice("Card suspended. Restore it anytime in Manage Deck.");
+        } else if (action === "unsuspend") {
+          setNotice("Card unsuspended.");
+        } else if (action === "reset") {
+          setNotice("Card progress reset to New.");
+        }
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to update card."
+        );
+      } finally {
+        setIsSubmitting(false);
+      }
+    },
+    [handleRemoveFromQueue, isSubmitting]
+  );
+
+  // Keyboard-first study shortcuts
   useEffect(() => {
-    if (!mounted || loading || viewMode !== "review" || !activeCard) return;
+    if (!mounted || loading || viewMode !== "review") return;
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "Escape" && quickEditOpen) {
+        event.preventDefault();
+        setQuickEditOpen(false);
+        return;
+      }
 
       const target = event.target as HTMLElement | null;
-      if (
+      const isTyping =
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.isContentEditable)
+          target.isContentEditable);
+
+      if (isTyping || quickEditOpen) return;
+
+      const lower = event.key.toLowerCase();
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        lower === "z" &&
+        lastUndo
       ) {
+        event.preventDefault();
+        void handleUndo();
         return;
       }
+
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      if (lower === "z" && lastUndo) {
+        event.preventDefault();
+        void handleUndo();
+        return;
+      }
+
+      if (!activeCard) return;
 
       if (event.code === "Space") {
         event.preventDefault();
@@ -309,7 +514,16 @@ export function FlashcardWorkspace() {
         return;
       }
 
-      if (event.key === "ArrowRight") {
+      if (lower === "b" && !isSubmitting) {
+        event.preventDefault();
+        void handleCardAction(activeCard.id, "bury");
+      } else if (lower === "s" && !isSubmitting) {
+        event.preventDefault();
+        void handleCardAction(activeCard.id, "suspend");
+      } else if (lower === "e") {
+        event.preventDefault();
+        setQuickEditOpen(true);
+      } else if (event.key === "ArrowRight") {
         event.preventDefault();
         handleNavigate(1);
       } else if (event.key === "ArrowLeft") {
@@ -326,13 +540,18 @@ export function FlashcardWorkspace() {
     viewMode,
     activeCard,
     revealed,
+    quickEditOpen,
     isSubmitting,
+    lastUndo,
     handleRate,
+    handleUndo,
+    handleCardAction,
     handleNavigate,
   ]);
 
   const handleCreateCard = async (input: FlashcardInput) => {
     setError(null);
+    setNotice(null);
     setIsSubmitting(true);
     try {
       const created = await createFlashcardRequest(input);
@@ -341,6 +560,7 @@ export function FlashcardWorkspace() {
       setNowMs(now.getTime());
       setCards(updated);
       resetQueueState(updated, trackFilter, domainFilter, reviewAhead, now);
+      setNotice("Card created.");
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to create flashcard."
@@ -352,12 +572,15 @@ export function FlashcardWorkspace() {
 
   const handleUpdateCard = async (id: string, input: FlashcardInput) => {
     setError(null);
+    setNotice(null);
     setIsSubmitting(true);
     try {
       const updatedCard = await updateFlashcardRequest(id, input);
       setCards((prev) =>
         prev.map((card) => (card.id === id ? updatedCard : card))
       );
+      setQuickEditOpen(false);
+      setNotice("Card updated.");
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to update flashcard."
@@ -369,11 +592,13 @@ export function FlashcardWorkspace() {
 
   const handleDeleteCard = async (id: string) => {
     setError(null);
+    setNotice(null);
     setIsSubmitting(true);
     try {
       await deleteFlashcardRequest(id);
       setCards((prev) => prev.filter((card) => card.id !== id));
       setSessionQueue((prev) => prev.filter((item) => item !== id));
+      setNotice("Card deleted.");
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to delete flashcard."
@@ -383,8 +608,33 @@ export function FlashcardWorkspace() {
     }
   };
 
+  const handleBulkImport = async (items: FlashcardInput[]): Promise<boolean> => {
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const { createdCount, cards: createdCards } =
+        await bulkImportFlashcardsRequest(items);
+      const updated = [...createdCards, ...cards];
+      const now = new Date();
+      setNowMs(now.getTime());
+      setCards(updated);
+      resetQueueState(updated, trackFilter, domainFilter, reviewAhead, now);
+      setNotice(`Imported ${createdCount} ${createdCount === 1 ? "card" : "cards"}.`);
+      return true;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to bulk import flashcards."
+      );
+      return false;
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleResetDeck = async () => {
     setError(null);
+    setNotice(null);
     setIsSubmitting(true);
     try {
       const data = await resetFlashcardsRequest();
@@ -396,6 +646,7 @@ export function FlashcardWorkspace() {
       setDomainFilter("ALL");
       setReviewAhead(false);
       resetQueueState(data.cards, "ALL", "ALL", false, now);
+      setNotice("Deck reset to starter cards.");
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to reset starter deck."
@@ -418,7 +669,7 @@ export function FlashcardWorkspace() {
 
   return (
     <div className="space-y-7">
-      {/* Editorial Header + Telemetry */}
+      {/* Editorial Header + Anki Telemetry */}
       <section className="flex flex-col justify-between gap-4 border-b border-[var(--border-subtle)] pb-5 sm:flex-row sm:items-end">
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight text-[var(--foreground)] sm:text-3xl">
@@ -429,16 +680,7 @@ export function FlashcardWorkspace() {
           </p>
         </div>
 
-        <dl className="flex items-center gap-5 font-mono text-xs tabular-nums">
-          <div>
-            <dt className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
-              Due
-            </dt>
-            <dd className="text-sm font-semibold text-[var(--foreground)]">
-              {telemetry.dueCount}
-            </dd>
-          </div>
-          <div className="h-6 w-px bg-[var(--border-subtle)]" />
+        <dl className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums sm:gap-5">
           <div>
             <dt className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
               New
@@ -450,9 +692,27 @@ export function FlashcardWorkspace() {
           <div className="h-6 w-px bg-[var(--border-subtle)]" />
           <div>
             <dt className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
-              Done Today
+              Learn
+            </dt>
+            <dd className="text-sm font-semibold text-[var(--accent-aws)]">
+              {telemetry.learningCount}
+            </dd>
+          </div>
+          <div className="h-6 w-px bg-[var(--border-subtle)]" />
+          <div>
+            <dt className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
+              Due
             </dt>
             <dd className="text-sm font-semibold text-[var(--accent-drill)]">
+              {telemetry.dueCount}
+            </dd>
+          </div>
+          <div className="h-6 w-px bg-[var(--border-subtle)]" />
+          <div>
+            <dt className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
+              Done Today
+            </dt>
+            <dd className="text-sm font-semibold text-[var(--foreground)]">
               {todayStats.reviewedCount}
             </dd>
           </div>
@@ -484,115 +744,160 @@ export function FlashcardWorkspace() {
         </div>
       )}
 
-      {/* Control Strip: Track Tabs, Domain Filter, Mode Switcher */}
+      {notice && !error && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-muted)]/45 px-4 py-2 text-xs text-[var(--muted)]"
+        >
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="hover:text-[var(--foreground)]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Control Strip: Track/Domain Filters (Review) + Mode Switcher */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-3">
-          <div
-            role="tablist"
-            aria-label="Filter by certification track"
-            className="flex items-center border-b border-[var(--border-subtle)]"
-          >
-            {TRACK_TABS.map(({ value, label }) => {
-              const active = trackFilter === value;
-              return (
-                <button
-                  key={value}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => handleTrackChange(value)}
-                  className={`relative px-3 py-2 text-xs font-medium transition-colors ${
-                    active
-                      ? "text-[var(--foreground)]"
-                      : "text-[var(--muted)] hover:text-[var(--foreground)]"
-                  }`}
-                >
-                  <span>{label}</span>
-                  {active && (
-                    <motion.span
-                      layoutId="flashcard-track-underline"
-                      transition={
-                        prefersReduced
-                          ? { duration: 0 }
-                          : { type: "spring", stiffness: 420, damping: 34 }
-                      }
-                      className="absolute inset-x-1 -bottom-px h-0.5 bg-[var(--foreground)]"
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {viewMode === "review" && (
-            <div>
-              <label htmlFor="domain-filter" className="sr-only">
-                Filter by exam domain
-              </label>
-              <select
-                id="domain-filter"
-                value={domainFilter}
-                onChange={(e) => handleDomainChange(e.target.value)}
-                className="min-h-[38px] rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-2.5 text-base text-[var(--foreground)] focus:border-[var(--accent-ccna)] focus:outline-none sm:text-xs"
+          {viewMode === "review" ? (
+            <>
+              <div
+                role="tablist"
+                aria-label="Filter by certification track"
+                className="flex items-center border-b border-[var(--border-subtle)]"
               >
-                <option value="ALL">All Domains</option>
-                {availableDomains.map((domain) => (
-                  <option key={domain} value={domain}>
-                    {domain}
-                  </option>
-                ))}
-              </select>
-            </div>
+                {TRACK_TABS.map(({ value, label }) => {
+                  const active = trackFilter === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => handleTrackChange(value)}
+                      className={`relative px-3 py-2 text-xs font-medium transition-colors ${
+                        active
+                          ? "text-[var(--foreground)]"
+                          : "text-[var(--muted)] hover:text-[var(--foreground)]"
+                      }`}
+                    >
+                      <span>{label}</span>
+                      {active && (
+                        <motion.span
+                          layoutId="flashcard-track-underline"
+                          transition={
+                            prefersReduced
+                              ? { duration: 0 }
+                              : { type: "spring", stiffness: 420, damping: 34 }
+                          }
+                          className="absolute inset-x-1 -bottom-px h-0.5 bg-[var(--foreground)]"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div>
+                <label htmlFor="domain-filter" className="sr-only">
+                  Filter by exam domain
+                </label>
+                <select
+                  id="domain-filter"
+                  value={domainFilter}
+                  onChange={(e) => handleDomainChange(e.target.value)}
+                  className="min-h-[38px] rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-2.5 text-base text-[var(--foreground)] focus:border-[var(--accent-ccna)] focus:outline-none sm:text-xs"
+                >
+                  <option value="ALL">All Domains</option>
+                  {availableDomains.map((domain) => (
+                    <option key={domain} value={domain}>
+                      {domain}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </>
+          ) : (
+            <p className="font-mono text-xs text-[var(--muted)]">
+              {viewMode === "decks"
+                ? "Deck Overview"
+                : `Browser & Import · ${cards.length} total`}
+            </p>
           )}
         </div>
 
         <div className="inline-flex self-start rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] p-0.5 sm:self-auto">
-          <button
-            type="button"
-            onClick={() => {
-              setOpenCreateOnManage(false);
-              setViewMode("review");
-            }}
-            className={`min-h-[36px] rounded px-3 text-xs font-medium transition-colors ${
-              viewMode === "review"
-                ? "bg-[var(--foreground)] text-[var(--surface)]"
-                : "text-[var(--muted)] hover:text-[var(--foreground)]"
-            }`}
-          >
-            Review
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpenCreateOnManage(false);
-              setViewMode("manage");
-            }}
-            className={`min-h-[36px] rounded px-3 text-xs font-medium transition-colors ${
-              viewMode === "manage"
-                ? "bg-[var(--foreground)] text-[var(--surface)]"
-                : "text-[var(--muted)] hover:text-[var(--foreground)]"
-            }`}
-          >
-            Manage Deck ({cards.length})
-          </button>
+          {(
+            [
+              { value: "decks", label: "Decks" },
+              { value: "review", label: "Review" },
+              { value: "manage", label: `Manage Deck (${cards.length})` },
+            ] as const
+          ).map((mode) => (
+            <button
+              key={mode.value}
+              type="button"
+              onClick={() => {
+                setOpenCreateOnManage(false);
+                setQuickEditOpen(false);
+                setViewMode(mode.value);
+              }}
+              className={`min-h-[36px] rounded px-3 text-xs font-medium transition-colors ${
+                viewMode === mode.value
+                  ? "bg-[var(--foreground)] text-[var(--surface)]"
+                  : "text-[var(--muted)] hover:text-[var(--foreground)]"
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
         </div>
       </div>
 
       {/* Main Content */}
-      {viewMode === "review" ? (
+      {viewMode === "decks" && (
+        <DeckOverview
+          cards={cards}
+          nowMs={nowMs}
+          relearningIds={relearningIds}
+          onStudyDeck={handleStudyDeck}
+          onOpenManage={(openCreate) => {
+            setOpenCreateOnManage(Boolean(openCreate));
+            setViewMode("manage");
+          }}
+        />
+      )}
+
+      {viewMode === "review" && (
         <ReviewCardStage
           card={activeCard}
           queueIndex={safeIndex}
           queueTotal={validQueue.length}
           isRelearning={activeCard ? relearningIds.has(activeCard.id) : false}
           revealed={revealed}
+          isSubmitting={isSubmitting}
           matchInput={matchInput}
           onMatchInputChange={setMatchInput}
           onReveal={() => setRevealed(true)}
           onRate={(rating) => void handleRate(rating)}
           onNavigate={handleNavigate}
+          onBury={() =>
+            activeCard && void handleCardAction(activeCard.id, "bury")
+          }
+          onSuspend={() =>
+            activeCard && void handleCardAction(activeCard.id, "suspend")
+          }
+          quickEditOpen={quickEditOpen}
+          onQuickEditToggle={setQuickEditOpen}
+          onQuickEditSave={handleUpdateCard}
+          lastUndoLabel={lastUndo?.label ?? null}
+          onUndo={() => void handleUndo()}
           todayStats={todayStats}
-          totalMatchingCards={matchingCards.length}
+          totalMatchingCards={matchingActiveCards.length}
           hasFilters={trackFilter !== "ALL" || domainFilter !== "ALL"}
           onClearFilters={handleClearFilters}
           onReviewAhead={handleReviewAhead}
@@ -601,15 +906,20 @@ export function FlashcardWorkspace() {
             setViewMode("manage");
           }}
         />
-      ) : (
+      )}
+
+      {viewMode === "manage" && (
         <DeckManager
           cards={cards}
           nowMs={nowMs}
+          isSubmitting={isSubmitting}
           initialCreateOpen={openCreateOnManage}
-          onCreateCard={(input) => void handleCreateCard(input)}
-          onUpdateCard={(id, input) => void handleUpdateCard(id, input)}
-          onDeleteCard={(id) => void handleDeleteCard(id)}
-          onResetDeck={() => void handleResetDeck()}
+          onCreateCard={handleCreateCard}
+          onUpdateCard={handleUpdateCard}
+          onDeleteCard={handleDeleteCard}
+          onCardAction={handleCardAction}
+          onBulkImport={handleBulkImport}
+          onResetDeck={handleResetDeck}
         />
       )}
     </div>

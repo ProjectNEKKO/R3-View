@@ -1,18 +1,30 @@
 import { NextResponse } from "next/server";
-import type { Flashcard as FlashcardRow, PrismaClient } from "@/generated/prisma/client";
-import type { RecallRating } from "@/lib/sm2";
+import type {
+  Flashcard as FlashcardRow,
+  PrismaClient,
+} from "@/generated/prisma/client";
+import { extractClozeSummary, hasClozeTokens } from "@/lib/cloze";
+import { MIN_EASE_FACTOR, type RecallRating } from "@/lib/sm2";
 import {
   STARTER_DECK_SEEDS,
   getTodayKey,
+  type CardActionType,
   type CardType,
   type CertTrack,
   type DailyReviewStats,
   type Flashcard,
   type FlashcardInput,
+  type PreviousSm2Snapshot,
 } from "@/lib/flashcards-store";
 
 const MAX_DOMAIN_LENGTH = 120;
 const MAX_TEXT_LENGTH = 2000;
+const VALID_ACTIONS = new Set<CardActionType>([
+  "bury",
+  "suspend",
+  "unsuspend",
+  "reset",
+]);
 
 export function apiError(status: number, code: string, message: string) {
   return NextResponse.json({ error: { code, message } }, { status });
@@ -36,6 +48,8 @@ export function serializeFlashcard(row: FlashcardRow): Flashcard {
     prompt: row.prompt,
     answer: row.answer,
     ...(row.note ? { note: row.note } : {}),
+    suspended: row.suspended,
+    lapses: row.lapses,
     createdAt: row.createdAt.toISOString(),
     intervalDays: row.intervalDays,
     easeFactor: row.easeFactor,
@@ -56,14 +70,14 @@ export function validateFlashcardInput(
   const type = raw.type;
   const domain = typeof raw.domain === "string" ? raw.domain.trim() : "";
   const prompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
-  const answer = typeof raw.answer === "string" ? raw.answer.trim() : "";
+  const answerRaw = typeof raw.answer === "string" ? raw.answer.trim() : "";
   const noteRaw = raw.note;
 
   if (track !== "CCNA" && track !== "AWS") {
     return { ok: false, message: "Track must be CCNA or AWS." };
   }
-  if (type !== "standard" && type !== "match") {
-    return { ok: false, message: "Mode must be standard or match." };
+  if (type !== "standard" && type !== "match" && type !== "cloze") {
+    return { ok: false, message: "Mode must be standard, match, or cloze." };
   }
   if (!domain || domain.length > MAX_DOMAIN_LENGTH) {
     return {
@@ -77,6 +91,20 @@ export function validateFlashcardInput(
       message: `Prompt is required (max ${MAX_TEXT_LENGTH} characters).`,
     };
   }
+
+  let answer = answerRaw;
+  if (type === "cloze") {
+    if (!hasClozeTokens(prompt)) {
+      return {
+        ok: false,
+        message: "Cloze prompt must include at least one {{answer}} blank.",
+      };
+    }
+    if (!answer) {
+      answer = extractClozeSummary(prompt);
+    }
+  }
+
   if (!answer || answer.length > MAX_TEXT_LENGTH) {
     return {
       ok: false,
@@ -127,6 +155,99 @@ export function validateRating(
   }
 
   return { ok: true, rating };
+}
+
+export function validateUndoPayload(
+  body: unknown
+):
+  | {
+      ok: true;
+      data: { reviewLogId: string; previousState: PreviousSm2Snapshot };
+    }
+  | { ok: false; message: string } {
+  if (typeof body !== "object" || body === null) {
+    return { ok: false, message: "Request body must be a JSON object." };
+  }
+
+  const raw = body as Record<string, unknown>;
+  const reviewLogId =
+    typeof raw.reviewLogId === "string" ? raw.reviewLogId.trim() : "";
+  if (!reviewLogId) {
+    return { ok: false, message: "reviewLogId is required." };
+  }
+
+  const prev = raw.previousState;
+  if (typeof prev !== "object" || prev === null) {
+    return { ok: false, message: "previousState is required." };
+  }
+
+  const p = prev as Record<string, unknown>;
+  const intervalDays = p.intervalDays;
+  const easeFactor = p.easeFactor;
+  const repetitions = p.repetitions;
+  const lapses = p.lapses;
+  const nextReviewAt = p.nextReviewAt;
+
+  if (
+    typeof intervalDays !== "number" ||
+    !Number.isInteger(intervalDays) ||
+    intervalDays < 0
+  ) {
+    return { ok: false, message: "Invalid intervalDays in previousState." };
+  }
+  if (
+    typeof easeFactor !== "number" ||
+    !Number.isFinite(easeFactor) ||
+    easeFactor < MIN_EASE_FACTOR
+  ) {
+    return { ok: false, message: "Invalid easeFactor in previousState." };
+  }
+  if (
+    typeof repetitions !== "number" ||
+    !Number.isInteger(repetitions) ||
+    repetitions < 0
+  ) {
+    return { ok: false, message: "Invalid repetitions in previousState." };
+  }
+  if (typeof lapses !== "number" || !Number.isInteger(lapses) || lapses < 0) {
+    return { ok: false, message: "Invalid lapses in previousState." };
+  }
+  if (
+    typeof nextReviewAt !== "string" ||
+    Number.isNaN(new Date(nextReviewAt).getTime())
+  ) {
+    return { ok: false, message: "Invalid nextReviewAt in previousState." };
+  }
+
+  return {
+    ok: true,
+    data: {
+      reviewLogId,
+      previousState: {
+        intervalDays,
+        easeFactor,
+        repetitions,
+        lapses,
+        nextReviewAt,
+      },
+    },
+  };
+}
+
+export function validateCardAction(
+  body: unknown
+): { ok: true; action: CardActionType } | { ok: false; message: string } {
+  if (typeof body !== "object" || body === null) {
+    return { ok: false, message: "Request body must be a JSON object." };
+  }
+  const action = (body as Record<string, unknown>).action;
+  if (typeof action !== "string" || !VALID_ACTIONS.has(action as CardActionType)) {
+    return {
+      ok: false,
+      message: "Action must be bury, suspend, unsuspend, or reset.",
+    };
+  }
+  return { ok: true, action: action as CardActionType };
 }
 
 export async function getTodayStats(

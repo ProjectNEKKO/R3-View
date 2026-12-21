@@ -18,6 +18,7 @@ enum CertTrack {
 enum CardType {
   standard
   match
+  cloze
 }
 
 model Flashcard {
@@ -28,6 +29,8 @@ model Flashcard {
   prompt       String
   answer       String
   note         String?
+  suspended    Boolean     @default(false)
+  lapses       Int         @default(0)
   intervalDays Int         @default(0)
   easeFactor   Float       @default(2.5)
   repetitions  Int         @default(0)

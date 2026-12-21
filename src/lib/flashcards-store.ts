@@ -1,7 +1,8 @@
 import type { RecallRating, Sm2Result } from "@/lib/sm2";
 
 export type CertTrack = "CCNA" | "AWS";
-export type CardType = "standard" | "match";
+export type CardType = "standard" | "match" | "cloze";
+export type CardActionType = "bury" | "suspend" | "unsuspend" | "reset";
 
 export interface Flashcard {
   id: string;
@@ -11,6 +12,8 @@ export interface Flashcard {
   prompt: string;
   answer: string;
   note?: string;
+  suspended: boolean;
+  lapses: number;
   createdAt: string;
   intervalDays: number;
   easeFactor: number;
@@ -33,6 +36,14 @@ export interface DailyReviewStats {
   againCount: number;
 }
 
+export interface PreviousSm2Snapshot {
+  intervalDays: number;
+  easeFactor: number;
+  repetitions: number;
+  lapses: number;
+  nextReviewAt: string;
+}
+
 export interface FlashcardsPayload {
   cards: Flashcard[];
   todayStats: DailyReviewStats;
@@ -42,6 +53,8 @@ export interface ReviewResponsePayload {
   card: Flashcard;
   result: Omit<Sm2Result, "nextReviewAt"> & { nextReviewAt: string };
   todayStats: DailyReviewStats;
+  reviewLogId: string;
+  previousState: PreviousSm2Snapshot;
 }
 
 export const DEFAULT_DOMAINS: Record<CertTrack, string[]> = {
@@ -192,6 +205,23 @@ export const STARTER_DECK_SEEDS: FlashcardInput[] = [
     answer: "Business Support",
     note: "Developer provides email-only access during business hours; Enterprise adds a Technical Account Manager (TAM).",
   },
+  // Cloze Deletion starters (2 cards)
+  {
+    track: "CCNA",
+    domain: "IP Connectivity",
+    type: "cloze",
+    prompt: "OSPF uses a default Administrative Distance of {{c1::110}} and sends Hello packets to multicast {{c2::224.0.0.5}}.",
+    answer: "110 · 224.0.0.5",
+    note: "DR/BDR routers listen on 224.0.0.6.",
+  },
+  {
+    track: "AWS",
+    domain: "Security & Compliance",
+    type: "cloze",
+    prompt: "AWS {{c1::IAM}} is a global service, while {{c2::Security Groups}} are stateful virtual firewalls scoped to a VPC.",
+    answer: "IAM · Security Groups",
+    note: "Network ACLs (NACLs) are stateless and operate at the subnet level.",
+  },
 ];
 
 /** Return local calendar date key in YYYY-MM-DD format. */
@@ -279,4 +309,43 @@ export async function resetFlashcardsRequest(): Promise<FlashcardsPayload> {
     method: "POST",
   });
   return readApiJson<FlashcardsPayload>(res);
+}
+
+export async function undoReviewRequest(
+  id: string,
+  payload: { reviewLogId: string; previousState: PreviousSm2Snapshot }
+): Promise<{ card: Flashcard; todayStats: DailyReviewStats }> {
+  const res = await fetch(`/api/flashcards/${encodeURIComponent(id)}/undo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return readApiJson<{ card: Flashcard; todayStats: DailyReviewStats }>(res);
+}
+
+export async function cardActionRequest(
+  id: string,
+  action: CardActionType
+): Promise<Flashcard> {
+  const res = await fetch(
+    `/api/flashcards/${encodeURIComponent(id)}/action`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    }
+  );
+  const data = await readApiJson<{ card: Flashcard }>(res);
+  return data.card;
+}
+
+export async function bulkImportFlashcardsRequest(
+  cards: FlashcardInput[]
+): Promise<{ createdCount: number; cards: Flashcard[] }> {
+  const res = await fetch("/api/flashcards/bulk", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cards }),
+  });
+  return readApiJson<{ createdCount: number; cards: Flashcard[] }>(res);
 }
