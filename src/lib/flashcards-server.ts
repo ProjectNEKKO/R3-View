@@ -18,7 +18,7 @@ import {
 } from "@/lib/flashcards-store";
 
 const MAX_DOMAIN_LENGTH = 120;
-const MAX_TEXT_LENGTH = 2000;
+const MAX_TEXT_LENGTH = 10000;
 const VALID_ACTIONS = new Set<CardActionType>([
   "bury",
   "suspend",

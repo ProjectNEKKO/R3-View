@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
   Download,
+  FileArchive,
   History,
   Pencil,
   Plus,
@@ -16,11 +17,16 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { stripMediaTokens } from "@/lib/card-content";
 import { extractClozeSummary, hasClozeTokens } from "@/lib/cloze";
 import { exportCardsToTsv, parseBulkCards } from "@/lib/flashcards-import";
 import { formatInterval, isCardDue } from "@/lib/sm2";
 import {
   DEFAULT_DOMAINS,
+  previewApkgRequest,
+  type ApkgDomainMode,
+  type ApkgImportOptions,
+  type ApkgPreviewPayload,
   type CardActionType,
   type CardType,
   type CertTrack,
@@ -38,7 +44,16 @@ interface DeckManagerProps {
   onDeleteCard: (id: string) => Promise<void>;
   onCardAction: (id: string, action: CardActionType) => Promise<void>;
   onBulkImport: (items: FlashcardInput[]) => Promise<boolean>;
+  onApkgImport: (file: File, options: ApkgImportOptions) => Promise<boolean>;
   onResetDeck: () => Promise<void>;
+}
+
+const MAX_APKG_CLIENT_BYTES = 50 * 1024 * 1024;
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 type StatusFilter = "all" | "active" | "suspended";
@@ -92,6 +107,7 @@ export function DeckManager({
   onDeleteCard,
   onCardAction,
   onBulkImport,
+  onApkgImport,
   onResetDeck,
 }: DeckManagerProps) {
   const [search, setSearch] = useState("");
@@ -106,10 +122,92 @@ export function DeckManager({
   const formRef = useRef<HTMLFormElement | null>(null);
 
   const [importOpen, setImportOpen] = useState(false);
+  const [importTab, setImportTab] = useState<"text" | "apkg">("text");
   const [importTrack, setImportTrack] = useState<CertTrack>("CCNA");
   const [importDomain, setImportDomain] = useState(DEFAULT_DOMAINS.CCNA[0]);
   const [importType, setImportType] = useState<CardType>("standard");
   const [importText, setImportText] = useState("");
+
+  const [apkgFile, setApkgFile] = useState<File | null>(null);
+  const [apkgDomainMode, setApkgDomainMode] =
+    useState<ApkgDomainMode>("subdecks");
+  const [apkgPreserveScheduling, setApkgPreserveScheduling] = useState(false);
+  const [apkgSkipDuplicates, setApkgSkipDuplicates] = useState(true);
+  const [apkgPreview, setApkgPreview] = useState<ApkgPreviewPayload | null>(
+    null
+  );
+  const [apkgPreviewLoading, setApkgPreviewLoading] = useState(false);
+  const [apkgPreviewError, setApkgPreviewError] = useState<string | null>(null);
+  const [apkgDragging, setApkgDragging] = useState(false);
+  const apkgRequestIdRef = useRef(0);
+  const suggestedForFileRef = useRef<File | null>(null);
+  const apkgInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!importOpen || importTab !== "apkg" || !apkgFile) {
+      return;
+    }
+
+    const trimmedDomain = importDomain.trim();
+    if (!trimmedDomain) {
+      return;
+    }
+
+    const requestId = apkgRequestIdRef.current + 1;
+    apkgRequestIdRef.current = requestId;
+
+    const timer = window.setTimeout(() => {
+      if (apkgRequestIdRef.current !== requestId) return;
+      setApkgPreviewLoading(true);
+      setApkgPreviewError(null);
+      void previewApkgRequest(apkgFile, {
+        track: importTrack,
+        domain: trimmedDomain,
+        domainMode: apkgDomainMode,
+        preserveScheduling: apkgPreserveScheduling,
+        skipDuplicates: apkgSkipDuplicates,
+      })
+        .then((data) => {
+          if (apkgRequestIdRef.current !== requestId) return;
+          setApkgPreview(data);
+          setApkgPreviewLoading(false);
+          if (
+            data.suggestedTrack &&
+            suggestedForFileRef.current !== apkgFile &&
+            data.suggestedTrack !== importTrack
+          ) {
+            suggestedForFileRef.current = apkgFile;
+            setImportTrack(data.suggestedTrack);
+            setImportDomain(DEFAULT_DOMAINS[data.suggestedTrack][0]);
+          } else {
+            suggestedForFileRef.current = apkgFile;
+          }
+        })
+        .catch((err) => {
+          if (apkgRequestIdRef.current !== requestId) return;
+          setApkgPreview(null);
+          setApkgPreviewLoading(false);
+          setApkgPreviewError(
+            err instanceof Error
+              ? err.message
+              : "Unable to preview .apkg archive."
+          );
+        });
+    }, 220);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    importOpen,
+    importTab,
+    apkgFile,
+    importTrack,
+    importDomain,
+    apkgDomainMode,
+    apkgPreserveScheduling,
+    apkgSkipDuplicates,
+  ]);
 
   const parsedImport = useMemo(
     () =>
@@ -258,8 +356,60 @@ export function DeckManager({
     URL.revokeObjectURL(url);
   };
 
+  const handleSelectApkgFile = (file: File | null) => {
+    setApkgPreview(null);
+    setApkgPreviewError(null);
+    suggestedForFileRef.current = null;
+    if (!file) {
+      setApkgFile(null);
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith(".apkg")) {
+      setApkgFile(null);
+      setApkgPreviewError("Please select a file ending in .apkg.");
+      return;
+    }
+    if (file.size === 0) {
+      setApkgFile(null);
+      setApkgPreviewError("The selected file is empty.");
+      return;
+    }
+    if (file.size > MAX_APKG_CLIENT_BYTES) {
+      setApkgFile(null);
+      setApkgPreviewError("Maximum .apkg file size is 50 MB.");
+      return;
+    }
+    setApkgFile(file);
+  };
+
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importTab === "apkg") {
+      if (
+        !apkgFile ||
+        !importDomain.trim() ||
+        apkgPreviewLoading ||
+        !apkgPreview ||
+        apkgPreview.importableCount === 0
+      ) {
+        return;
+      }
+      const ok = await onApkgImport(apkgFile, {
+        track: importTrack,
+        domain: importDomain.trim(),
+        domainMode: apkgDomainMode,
+        preserveScheduling: apkgPreserveScheduling,
+        skipDuplicates: apkgSkipDuplicates,
+      });
+      if (ok) {
+        setApkgFile(null);
+        setApkgPreview(null);
+        setApkgPreviewError(null);
+        suggestedForFileRef.current = null;
+        setImportOpen(false);
+      }
+      return;
+    }
     if (!importDomain.trim() || parsedImport.items.length === 0) return;
     const ok = await onBulkImport(parsedImport.items);
     if (ok) {
@@ -425,22 +575,63 @@ export function DeckManager({
           onSubmit={(e) => void handleImportSubmit(e)}
           className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] p-4 sm:p-5"
         >
-          <div className="mb-4 flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-            <div>
+          <div className="mb-4 flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+            <div className="space-y-1">
               <h2 className="text-sm font-semibold text-[var(--foreground)]">
                 Bulk Import
               </h2>
               <p className="text-xs text-[var(--muted)]">
-                Paste Anki TSV (Tab), <span className="font-mono">Front :: Back :: Note</span>, CSV, or Cloze lines (max 200 per import).
+                {importTab === "text" ? (
+                  <>
+                    Paste Anki TSV (Tab),{" "}
+                    <span className="font-mono">Front :: Back :: Note</span>,
+                    CSV, or Cloze lines (max 200 per import).
+                  </>
+                ) : (
+                  "Upload any Anki .apkg deck (anki2, anki21, or modern anki21b) with cloze, type-in cards, images, and audio."
+                )}
               </p>
             </div>
             <button
               type="button"
               onClick={() => setImportOpen(false)}
               aria-label="Close bulk import"
-              className="inline-flex h-8 w-8 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
             >
               <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Import source"
+            className="mb-4 inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--background)] p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={importTab === "text"}
+              onClick={() => setImportTab("text")}
+              className={`min-h-[36px] rounded px-3 text-xs font-medium transition-colors ${
+                importTab === "text"
+                  ? "bg-[var(--surface)] text-[var(--foreground)]"
+                  : "text-[var(--muted)] hover:text-[var(--foreground)]"
+              }`}
+            >
+              Paste Text / TSV
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={importTab === "apkg"}
+              onClick={() => setImportTab("apkg")}
+              className={`min-h-[36px] rounded px-3 text-xs font-medium transition-colors ${
+                importTab === "apkg"
+                  ? "bg-[var(--surface)] text-[var(--foreground)]"
+                  : "text-[var(--muted)] hover:text-[var(--foreground)]"
+              }`}
+            >
+              Anki .apkg File
             </button>
           </div>
 
@@ -467,12 +658,36 @@ export function DeckManager({
               </select>
             </div>
 
+            {importTab === "apkg" && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="import-domain-mode"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]"
+                >
+                  Domain Mapping
+                </label>
+                <select
+                  id="import-domain-mode"
+                  value={apkgDomainMode}
+                  onChange={(e) =>
+                    setApkgDomainMode(e.target.value as ApkgDomainMode)
+                  }
+                  className="min-h-[42px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--background)] px-3 text-base text-[var(--foreground)] sm:text-sm"
+                >
+                  <option value="subdecks">Anki Subdecks</option>
+                  <option value="single">Single Domain</option>
+                </select>
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <label
                 htmlFor="import-domain"
                 className="block font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]"
               >
-                Exam Domain
+                {importTab === "apkg" && apkgDomainMode === "subdecks"
+                  ? "Fallback Domain"
+                  : "Exam Domain"}
               </label>
               <input
                 id="import-domain"
@@ -489,118 +704,382 @@ export function DeckManager({
               </datalist>
             </div>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="import-type"
-                className="block font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]"
-              >
-                Mode
-              </label>
-              <select
-                id="import-type"
-                value={importType}
-                onChange={(e) => setImportType(e.target.value as CardType)}
-                className="min-h-[42px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--background)] px-3 text-base text-[var(--foreground)] sm:text-sm"
-              >
-                <option value="standard">Standard Q&amp;A</option>
-                <option value="match">Command / Service Match</option>
-                <option value="cloze">Cloze Deletion</option>
-              </select>
-            </div>
+            {importTab === "text" && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="import-type"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]"
+                >
+                  Mode
+                </label>
+                <select
+                  id="import-type"
+                  value={importType}
+                  onChange={(e) => setImportType(e.target.value as CardType)}
+                  className="min-h-[42px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--background)] px-3 text-base text-[var(--foreground)] sm:text-sm"
+                >
+                  <option value="standard">Standard Q&amp;A</option>
+                  <option value="match">Command / Service Match</option>
+                  <option value="cloze">Cloze Deletion</option>
+                </select>
+              </div>
+            )}
           </div>
 
-          <div className="mt-4 space-y-1.5">
-            <label
-              htmlFor="import-textarea"
-              className="block font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]"
-            >
-              Cards (one per line)
-            </label>
-            <textarea
-              id="import-textarea"
-              rows={6}
-              value={importText}
-              onChange={(e) => setImportText(e.target.value)}
-              placeholder={
-                importType === "cloze"
-                  ? "Port {{c1::22}} is used by SSH.\nPort {{c1::443}} is used by HTTPS. :: TLS encrypted"
-                  : "Default AD for OSPF? :: 110 :: Lower AD wins\nDefault AD for eBGP? :: 20"
-              }
-              className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--background)] px-3 py-2 font-mono text-base text-[var(--foreground)] placeholder:text-[var(--muted)]/60 sm:text-xs"
-            />
-          </div>
+          {importTab === "text" ? (
+            <>
+              <div className="mt-4 space-y-1.5">
+                <label
+                  htmlFor="import-textarea"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]"
+                >
+                  Cards (one per line)
+                </label>
+                <textarea
+                  id="import-textarea"
+                  rows={6}
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  placeholder={
+                    importType === "cloze"
+                      ? "Port {{c1::22}} is used by SSH.\nPort {{c1::443}} is used by HTTPS. :: TLS encrypted"
+                      : "Default AD for OSPF? :: 110 :: Lower AD wins\nDefault AD for eBGP? :: 20"
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--background)] px-3 py-2 font-mono text-base text-[var(--foreground)] placeholder:text-[var(--muted)]/60 sm:text-xs"
+                />
+              </div>
 
-          {/* Live preview & line errors */}
-          {(parsedImport.items.length > 0 || parsedImport.errors.length > 0) && (
-            <div className="mt-4 space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-muted)]/35 p-3">
-              <p className="font-mono text-xs text-[var(--foreground)]">
-                Ready to import{" "}
-                <span className="font-semibold text-[var(--accent-drill)]">
-                  {parsedImport.items.length}
-                </span>{" "}
-                {parsedImport.items.length === 1 ? "card" : "cards"}
-                {parsedImport.errors.length > 0 && (
-                  <span className="text-[var(--accent-aws)]">
-                    {" "}
-                    · {parsedImport.errors.length} skipped
-                  </span>
-                )}
-              </p>
+              {/* Live preview & line errors */}
+              {(parsedImport.items.length > 0 ||
+                parsedImport.errors.length > 0) && (
+                <div className="mt-4 space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-muted)]/35 p-3">
+                  <p className="font-mono text-xs text-[var(--foreground)]">
+                    Ready to import{" "}
+                    <span className="font-semibold text-[var(--accent-drill)]">
+                      {parsedImport.items.length}
+                    </span>{" "}
+                    {parsedImport.items.length === 1 ? "card" : "cards"}
+                    {parsedImport.errors.length > 0 && (
+                      <span className="text-[var(--accent-aws)]">
+                        {" "}
+                        · {parsedImport.errors.length} skipped
+                      </span>
+                    )}
+                  </p>
 
-              {parsedImport.items.length > 0 && (
-                <ul className="divide-y divide-[var(--border-subtle)] text-xs">
-                  {parsedImport.items.slice(0, 5).map((item, idx) => (
-                    <li key={idx} className="py-1.5">
-                      <span className="font-medium text-[var(--foreground)]">
-                        {item.prompt}
-                      </span>
-                      <span className="mx-2 text-[var(--muted)]">→</span>
-                      <span className="font-mono text-[var(--muted)]">
-                        {item.answer}
-                      </span>
-                    </li>
-                  ))}
-                  {parsedImport.items.length > 5 && (
-                    <li className="pt-1.5 font-mono text-[11px] text-[var(--muted)]">
-                      + {parsedImport.items.length - 5} more...
-                    </li>
+                  {parsedImport.items.length > 0 && (
+                    <ul className="divide-y divide-[var(--border-subtle)] text-xs">
+                      {parsedImport.items.slice(0, 5).map((item, idx) => (
+                        <li key={idx} className="py-1.5">
+                          <span className="font-medium text-[var(--foreground)]">
+                            {item.prompt}
+                          </span>
+                          <span className="mx-2 text-[var(--muted)]">→</span>
+                          <span className="font-mono text-[var(--muted)]">
+                            {item.answer}
+                          </span>
+                        </li>
+                      ))}
+                      {parsedImport.items.length > 5 && (
+                        <li className="pt-1.5 font-mono text-[11px] text-[var(--muted)]">
+                          + {parsedImport.items.length - 5} more...
+                        </li>
+                      )}
+                    </ul>
                   )}
-                </ul>
+
+                  {parsedImport.errors.length > 0 && (
+                    <ul className="space-y-1 text-xs text-[var(--accent-aws)]">
+                      {parsedImport.errors.slice(0, 5).map((err) => (
+                        <li key={err.line} className="font-mono">
+                          Line {err.line}: {err.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
 
-              {parsedImport.errors.length > 0 && (
-                <ul className="space-y-1 text-xs text-[var(--accent-aws)]">
-                  {parsedImport.errors.slice(0, 5).map((err) => (
-                    <li key={err.line} className="font-mono">
-                      Line {err.line}: {err.reason}
-                    </li>
-                  ))}
-                </ul>
+              <div className="mt-4 flex items-center gap-2.5">
+                <button
+                  type="submit"
+                  disabled={
+                    isSubmitting ||
+                    !importDomain.trim() ||
+                    parsedImport.items.length === 0
+                  }
+                  className="inline-flex min-h-[42px] items-center rounded-md bg-[var(--foreground)] px-4 py-2 text-xs font-medium text-[var(--surface)] transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  Import {parsedImport.items.length}{" "}
+                  {parsedImport.items.length === 1 ? "Card" : "Cards"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="inline-flex min-h-[42px] items-center rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* File picker / dropzone */}
+              <div className="mt-4">
+                <input
+                  ref={apkgInputRef}
+                  id="apkg-file-input"
+                  type="file"
+                  accept=".apkg"
+                  onChange={(e) => {
+                    const selected = e.target.files?.[0] ?? null;
+                    handleSelectApkgFile(selected);
+                    e.target.value = "";
+                  }}
+                  className="sr-only"
+                />
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setApkgDragging(true);
+                  }}
+                  onDragLeave={() => setApkgDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setApkgDragging(false);
+                    const dropped = e.dataTransfer.files?.[0] ?? null;
+                    handleSelectApkgFile(dropped);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-2 rounded-md border border-dashed px-4 py-6 text-center transition-colors ${
+                    apkgDragging
+                      ? "border-[var(--accent-ccna)] bg-[var(--accent-ccna)]/5"
+                      : "border-[var(--border-subtle)] bg-[var(--background)]"
+                  }`}
+                >
+                  <FileArchive className="h-5 w-5 text-[var(--muted)]" />
+                  {apkgFile ? (
+                    <div className="space-y-1">
+                      <p className="font-mono text-xs font-medium text-[var(--foreground)]">
+                        {apkgFile.name}
+                      </p>
+                      <p className="font-mono text-[11px] text-[var(--muted)]">
+                        {formatFileSize(apkgFile.size)}
+                      </p>
+                      <div className="mt-2 flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => apkgInputRef.current?.click()}
+                          className="inline-flex min-h-[36px] items-center rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--foreground)] hover:bg-[var(--surface-muted)]"
+                        >
+                          Replace File
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectApkgFile(null)}
+                          className="inline-flex min-h-[36px] items-center rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="text-xs text-[var(--muted)]">
+                        Drag and drop an <span className="font-mono">.apkg</span>{" "}
+                        package here, or browse (max 50 MB).
+                      </p>
+                      <label
+                        htmlFor="apkg-file-input"
+                        className="mt-1 inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--surface-muted)]"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>Choose .apkg File</span>
+                      </label>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Options */}
+              <div className="mt-4 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:gap-5">
+                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-xs text-[var(--foreground)]">
+                  <input
+                    type="checkbox"
+                    checked={apkgSkipDuplicates}
+                    onChange={(e) => setApkgSkipDuplicates(e.target.checked)}
+                    className="h-4 w-4 accent-[var(--foreground)]"
+                  />
+                  <span>Skip duplicates already in {importTrack}</span>
+                </label>
+                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-xs text-[var(--foreground)]">
+                  <input
+                    type="checkbox"
+                    checked={apkgPreserveScheduling}
+                    onChange={(e) =>
+                      setApkgPreserveScheduling(e.target.checked)
+                    }
+                    className="h-4 w-4 accent-[var(--foreground)]"
+                  />
+                  <span>Preserve Anki scheduling &amp; suspended state</span>
+                </label>
+              </div>
+
+              {/* Preview status & breakdown */}
+              {apkgFile && !importDomain.trim() && (
+                <p
+                  role="alert"
+                  className="mt-4 rounded-md border border-[var(--accent-aws)]/40 bg-[var(--surface-muted)]/40 px-3 py-2 text-xs font-medium text-[var(--accent-aws)]"
+                >
+                  Enter a target or fallback domain.
+                </p>
               )}
-            </div>
+
+              {apkgPreviewLoading && importDomain.trim() && (
+                <p className="mt-4 font-mono text-xs text-[var(--muted)]">
+                  Inspecting .apkg archive...
+                </p>
+              )}
+
+              {apkgPreviewError && (
+                <p
+                  role="alert"
+                  className="mt-4 rounded-md border border-[var(--accent-aws)]/40 bg-[var(--surface-muted)]/40 px-3 py-2 text-xs font-medium text-[var(--accent-aws)]"
+                >
+                  {apkgPreviewError}
+                </p>
+              )}
+
+              {apkgPreview && !apkgPreviewLoading && importDomain.trim() && (
+                <div className="mt-4 space-y-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-muted)]/35 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-mono text-xs text-[var(--foreground)]">
+                      Ready to import{" "}
+                      <span className="font-semibold text-[var(--accent-drill)]">
+                        {apkgPreview.importableCount}
+                      </span>{" "}
+                      {apkgPreview.importableCount === 1 ? "card" : "cards"}
+                      {apkgPreview.duplicateCount > 0 && (
+                        <span className="text-[var(--muted)]">
+                          {" "}
+                          · {apkgPreview.duplicateCount} duplicate
+                          {apkgPreview.duplicateCount === 1 ? "" : "s"}
+                        </span>
+                      )}
+                      {apkgPreview.skippedCount > 0 && (
+                        <span className="text-[var(--accent-aws)]">
+                          {" "}
+                          · {apkgPreview.skippedCount} skipped
+                        </span>
+                      )}
+                      {apkgPreview.mediaCount > 0 && (
+                        <span className="text-[var(--muted)]">
+                          {" "}
+                          · {apkgPreview.mediaCount} media
+                        </span>
+                      )}
+                    </p>
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--muted)]">
+                      {apkgPreview.format}
+                    </span>
+                  </div>
+
+                  <p className="font-mono text-[11px] text-[var(--muted)]">
+                    Q&amp;A: {apkgPreview.countsByType.standard} · Match:{" "}
+                    {apkgPreview.countsByType.match} · Cloze:{" "}
+                    {apkgPreview.countsByType.cloze}
+                  </p>
+
+                  {apkgPreview.decks.length > 0 && (
+                    <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)]">
+                        Deck Mapping ({apkgPreview.decks.length})
+                      </p>
+                      <ul className="space-y-1 text-xs">
+                        {apkgPreview.decks.slice(0, 6).map((deck) => (
+                          <li
+                            key={deck.ankiDeck}
+                            className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]"
+                          >
+                            <span className="truncate text-[var(--muted)]">
+                              {deck.ankiDeck} →{" "}
+                              <span className="text-[var(--foreground)]">
+                                {deck.resolvedDomain}
+                              </span>
+                            </span>
+                            <span className="shrink-0 tabular-nums text-[var(--muted)]">
+                              {deck.count}
+                            </span>
+                          </li>
+                        ))}
+                        {apkgPreview.decks.length > 6 && (
+                          <li className="font-mono text-[11px] text-[var(--muted)]">
+                            + {apkgPreview.decks.length - 6} more decks...
+                          </li>
+                        )}
+                      </ul>
+                    </div>
+                  )}
+
+                  {apkgPreview.sampleCards.length > 0 && (
+                    <ul className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)] text-xs">
+                      {apkgPreview.sampleCards.map((item, idx) => (
+                        <li key={idx} className="py-1.5">
+                          <span className="mr-1.5 rounded border border-[var(--border-subtle)] px-1 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                            {modeBadge(item.type)}
+                          </span>
+                          <span className="font-medium text-[var(--foreground)]">
+                            {item.prompt}
+                          </span>
+                          <span className="mx-2 text-[var(--muted)]">→</span>
+                          <span className="font-mono text-[var(--muted)]">
+                            {item.answer}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {apkgPreview.warnings.length > 0 && (
+                    <ul className="space-y-1 border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--accent-aws)]">
+                      {apkgPreview.warnings.map((warning, idx) => (
+                        <li key={idx} className="font-mono text-[11px]">
+                          {warning}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-4 flex items-center gap-2.5">
+                <button
+                  type="submit"
+                  disabled={
+                    isSubmitting ||
+                    apkgPreviewLoading ||
+                    !apkgFile ||
+                    !importDomain.trim() ||
+                    !apkgPreview ||
+                    apkgPreview.importableCount === 0
+                  }
+                  className="inline-flex min-h-[42px] items-center rounded-md bg-[var(--foreground)] px-4 py-2 text-xs font-medium text-[var(--surface)] transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  {isSubmitting
+                    ? "Importing..."
+                    : `Import ${apkgPreview?.importableCount ?? 0} ${
+                        apkgPreview?.importableCount === 1 ? "Card" : "Cards"
+                      }`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="inline-flex min-h-[42px] items-center rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
           )}
-
-          <div className="mt-4 flex items-center gap-2.5">
-            <button
-              type="submit"
-              disabled={
-                isSubmitting ||
-                !importDomain.trim() ||
-                parsedImport.items.length === 0
-              }
-              className="inline-flex min-h-[42px] items-center rounded-md bg-[var(--foreground)] px-4 py-2 text-xs font-medium text-[var(--surface)] transition-opacity hover:opacity-90 disabled:opacity-40"
-            >
-              Import {parsedImport.items.length}{" "}
-              {parsedImport.items.length === 1 ? "Card" : "Cards"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setImportOpen(false)}
-              className="inline-flex min-h-[42px] items-center rounded-md border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-2 text-xs font-medium text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--foreground)]"
-            >
-              Cancel
-            </button>
-          </div>
         </form>
       )}
 
@@ -942,14 +1421,14 @@ export function DeckManager({
                                       )}
                                     </div>
                                     <p className="truncate text-sm font-medium text-[var(--foreground)]">
-                                      {card.prompt}
+                                      {stripMediaTokens(card.prompt)}
                                     </p>
                                     <p
                                       className={`truncate text-xs text-[var(--muted)] ${
                                         card.type === "match" ? "font-mono" : ""
                                       }`}
                                     >
-                                      {card.answer}
+                                      {stripMediaTokens(card.answer)}
                                     </p>
                                   </div>
 

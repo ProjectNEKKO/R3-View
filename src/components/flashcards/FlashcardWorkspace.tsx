@@ -9,10 +9,12 @@ import {
   createFlashcardRequest,
   deleteFlashcardRequest,
   fetchFlashcardsData,
+  importApkgRequest,
   resetFlashcardsRequest,
   reviewFlashcardRequest,
   undoReviewRequest,
   updateFlashcardRequest,
+  type ApkgImportOptions,
   type CardActionType,
   type CertTrack,
   type DailyReviewStats,
@@ -632,6 +634,44 @@ export function FlashcardWorkspace() {
     }
   };
 
+  const handleApkgImport = async (
+    file: File,
+    options: ApkgImportOptions
+  ): Promise<boolean> => {
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const result = await importApkgRequest(file, options);
+      const updated = [...result.cards, ...cards];
+      const now = new Date();
+      setNowMs(now.getTime());
+      setCards(updated);
+      resetQueueState(updated, trackFilter, domainFilter, reviewAhead, now);
+      const details: string[] = [];
+      if (result.mediaUploaded > 0) {
+        details.push(
+          `${result.mediaUploaded} media ${result.mediaUploaded === 1 ? "file" : "files"}`
+        );
+      }
+      if (result.skippedDuplicates > 0) {
+        details.push(`${result.skippedDuplicates} duplicates skipped`);
+      }
+      const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+      setNotice(
+        `Imported ${result.createdCount} ${result.createdCount === 1 ? "card" : "cards"}${suffix}.`
+      );
+      return true;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to import .apkg archive."
+      );
+      return false;
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleResetDeck = async () => {
     setError(null);
     setNotice(null);
@@ -919,6 +959,7 @@ export function FlashcardWorkspace() {
           onDeleteCard={handleDeleteCard}
           onCardAction={handleCardAction}
           onBulkImport={handleBulkImport}
+          onApkgImport={handleApkgImport}
           onResetDeck={handleResetDeck}
         />
       )}

@@ -53,3 +53,12 @@ model ReviewLog {
   @@index([reviewedAt])
   @@index([cardId])
 }
+
+model FlashcardMedia {
+  id        String   @id @default(cuid())
+  sha256    String   @unique
+  filename  String
+  mimeType  String
+  data      Bytes
+  createdAt DateTime @default(now())
+}

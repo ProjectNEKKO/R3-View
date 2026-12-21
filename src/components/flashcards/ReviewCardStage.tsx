@@ -14,11 +14,8 @@ import {
   Terminal,
   Undo2,
 } from "lucide-react";
-import {
-  extractClozeSummary,
-  hasClozeTokens,
-  parseClozeSegments,
-} from "@/lib/cloze";
+import { CardContent } from "@/components/flashcards/CardContent";
+import { extractClozeSummary, hasClozeTokens } from "@/lib/cloze";
 import {
   normalizeMatchInput,
   scheduleNextReview,
@@ -448,7 +445,6 @@ export function ReviewCardStage({
     normalizeMatchInput(matchInput) === normalizeMatchInput(card.answer);
 
   const isCloze = card.type === "cloze";
-  const clozeSegments = isCloze ? parseClozeSegments(card.prompt) : [];
   const showSeparateClozeAnswer =
     isCloze &&
     card.answer.trim() !== extractClozeSummary(card.prompt).trim();
@@ -564,33 +560,13 @@ export function ReviewCardStage({
                 <p className="font-mono text-[11px] uppercase tracking-wider text-[var(--muted)]">
                   Prompt
                 </p>
-                {isCloze ? (
-                  <h2 className="text-base font-medium leading-relaxed text-[var(--foreground)] sm:text-lg">
-                    {clozeSegments.map((seg, idx) =>
-                      seg.kind === "text" ? (
-                        <span key={idx}>{seg.value}</span>
-                      ) : revealed ? (
-                        <span
-                          key={idx}
-                          className="mx-0.5 inline-block rounded bg-[var(--accent-ccna)]/10 px-1.5 py-0.5 font-mono text-[0.92em] font-semibold text-[var(--accent-ccna)]"
-                        >
-                          {seg.answer}
-                        </span>
-                      ) : (
-                        <span
-                          key={idx}
-                          className="mx-0.5 inline-block rounded border border-[var(--accent-ccna)]/40 bg-[var(--surface-muted)] px-2 py-0.5 font-mono text-[0.88em] text-[var(--accent-ccna)]"
-                        >
-                          {seg.hint ? `[${seg.hint}]` : "[...]"}
-                        </span>
-                      )
-                    )}
-                  </h2>
-                ) : (
-                  <h2 className="text-base font-medium leading-relaxed text-[var(--foreground)] sm:text-lg">
-                    {card.prompt}
-                  </h2>
-                )}
+                <h2 className="text-base font-medium leading-relaxed text-[var(--foreground)] sm:text-lg">
+                  <CardContent
+                    text={card.prompt}
+                    cloze={isCloze}
+                    revealed={revealed}
+                  />
+                </h2>
               </div>
 
               {!revealed && card.type === "match" && (
@@ -705,7 +681,11 @@ export function ReviewCardStage({
                             : "text-base font-medium leading-relaxed text-[var(--foreground)]"
                         }
                       >
-                        {card.answer}
+                        {card.type === "match" ? (
+                          card.answer
+                        ) : (
+                          <CardContent text={card.answer} />
+                        )}
                       </p>
                     </div>
                   )}
@@ -716,7 +696,7 @@ export function ReviewCardStage({
                         !isCloze || showSeparateClozeAnswer ? "mt-4" : ""
                       } rounded-md border border-[var(--border-subtle)] bg-[var(--surface)]/80 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--muted)]`}
                     >
-                      {card.note}
+                      <CardContent text={card.note} />
                     </div>
                   )}
 

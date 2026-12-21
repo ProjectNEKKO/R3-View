@@ -349,3 +349,78 @@ export async function bulkImportFlashcardsRequest(
   });
   return readApiJson<{ createdCount: number; cards: Flashcard[] }>(res);
 }
+
+export type ApkgDomainMode = "subdecks" | "single";
+
+export interface ApkgImportOptions {
+  track: CertTrack;
+  domain: string;
+  domainMode: ApkgDomainMode;
+  preserveScheduling: boolean;
+  skipDuplicates: boolean;
+}
+
+export interface ApkgPreviewPayload {
+  format: "anki21b" | "anki21" | "anki2";
+  suggestedTrack: CertTrack | null;
+  totalParsed: number;
+  importableCount: number;
+  duplicateCount: number;
+  skippedCount: number;
+  mediaCount: number;
+  countsByType: { standard: number; match: number; cloze: number };
+  decks: Array<{ ankiDeck: string; resolvedDomain: string; count: number }>;
+  sampleCards: Array<{
+    domain: string;
+    type: CardType;
+    prompt: string;
+    answer: string;
+  }>;
+  warnings: string[];
+}
+
+export interface ApkgImportResponse {
+  createdCount: number;
+  skippedDuplicates: number;
+  mediaUploaded: number;
+  warnings: string[];
+  cards: Flashcard[];
+}
+
+function buildApkgFormData(
+  file: File,
+  mode: "preview" | "import",
+  options: ApkgImportOptions
+): FormData {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("mode", mode);
+  formData.append("track", options.track);
+  formData.append("domain", options.domain);
+  formData.append("domainMode", options.domainMode);
+  formData.append("preserveScheduling", String(options.preserveScheduling));
+  formData.append("skipDuplicates", String(options.skipDuplicates));
+  return formData;
+}
+
+export async function previewApkgRequest(
+  file: File,
+  options: ApkgImportOptions
+): Promise<ApkgPreviewPayload> {
+  const res = await fetch("/api/flashcards/import-apkg", {
+    method: "POST",
+    body: buildApkgFormData(file, "preview", options),
+  });
+  return readApiJson<ApkgPreviewPayload>(res);
+}
+
+export async function importApkgRequest(
+  file: File,
+  options: ApkgImportOptions
+): Promise<ApkgImportResponse> {
+  const res = await fetch("/api/flashcards/import-apkg", {
+    method: "POST",
+    body: buildApkgFormData(file, "import", options),
+  });
+  return readApiJson<ApkgImportResponse>(res);
+}
