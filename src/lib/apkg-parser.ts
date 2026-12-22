@@ -466,6 +466,44 @@ function tableExists(db: Database, name: string): boolean {
   return res.length > 0 && res[0].values.length > 0;
 }
 
+// Anki v18 schemas use custom collations (e.g. `COLLATE unicase`) absent in sql.js,
+// causing "no query solution" on WITHOUT ROWID tables like `fields` and `templates`.
+function patchUnknownCollations(db: Database): void {
+  const res = db.exec(
+    "SELECT rowid, sql FROM sqlite_master WHERE sql IS NOT NULL"
+  );
+  if (res.length === 0) return;
+
+  const updates: Array<[string, number]> = [];
+  for (const row of res[0].values) {
+    const rowid = Number(row[0]);
+    const sql = typeof row[1] === "string" ? row[1] : "";
+    if (!sql || !Number.isFinite(rowid)) continue;
+    const patched = sql.replace(
+      /\bCOLLATE\s+["'`]?([a-zA-Z_][a-zA-Z0-9_]*)["'`]?/gi,
+      (full, name: string) => {
+        const upper = name.toUpperCase();
+        return upper === "BINARY" || upper === "NOCASE" || upper === "RTRIM"
+          ? full
+          : "COLLATE NOCASE";
+      }
+    );
+    if (patched !== sql) {
+      updates.push([patched, rowid]);
+    }
+  }
+
+  if (updates.length === 0) return;
+  db.run("PRAGMA writable_schema = ON");
+  try {
+    for (const [sql, rowid] of updates) {
+      db.run("UPDATE sqlite_master SET sql = ? WHERE rowid = ?", [sql, rowid]);
+    }
+  } finally {
+    db.run("PRAGMA writable_schema = RESET");
+  }
+}
+
 function readCollectionMeta(db: Database): {
   crtSeconds: number;
   decks: Map<string, string>;
@@ -746,6 +784,8 @@ export async function parseApkgBuffer(
   const db = new SQL.Database(dbBytes);
 
   try {
+    patchUnknownCollations(db);
+
     if (!tableExists(db, "notes") || !tableExists(db, "cards")) {
       throw new Error(
         "The .apkg database is missing required notes/cards tables."

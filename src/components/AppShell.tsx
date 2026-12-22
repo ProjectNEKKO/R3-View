@@ -28,7 +28,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             href="/"
             className="py-3.5 text-sm font-semibold tracking-tight text-[var(--foreground)]"
           >
-            Cert Command Center
+            R3:View
           </Link>
 
           <nav aria-label="Primary" className="flex flex-wrap items-center gap-1">
@@ -39,11 +39,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   key={href}
                   href={href}
                   aria-current={active ? "page" : undefined}
-                  className={`relative px-2.5 py-3.5 text-xs font-medium transition-colors ${
-                    active
-                      ? "text-[var(--foreground)]"
-                      : "text-[var(--muted)] hover:text-[var(--foreground)]"
-                  }`}
+                  className={`relative px-2.5 py-3.5 text-xs font-medium transition-colors ${active
+                    ? "text-[var(--foreground)]"
+                    : "text-[var(--muted)] hover:text-[var(--foreground)]"
+                    }`}
                 >
                   <span>{label}</span>
                   {active && (
